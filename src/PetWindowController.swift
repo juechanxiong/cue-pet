@@ -24,13 +24,6 @@ final class PetWindowController: NSObject {
     private var globalMoveMonitor: Any?
     private var localMoveMonitor: Any?
     private var screenObserver: NSObjectProtocol?
-    private lazy var statusBarIconImage: NSImage? = {
-        let raw = NSImage(named: "AppIcon") ?? NSApp.applicationIconImage
-        guard let icon = raw?.copy() as? NSImage else { return nil }
-        icon.size = NSSize(width: 18, height: 18)
-        icon.isTemplate = false
-        return icon
-    }()
 
     override init() {
         let canvas = SpriteCanvasView(frame: NSRect(origin: .zero, size: NSSize(width: 96, height: 124)))
@@ -253,11 +246,7 @@ final class PetWindowController: NSObject {
 
     private func setupStatusItem() {
         if let btn = statusItem.button {
-            if let icon = statusBarIconImage {
-                btn.image = icon
-            }
-            btn.imagePosition = .imageLeading
-            btn.imageScaling = .scaleProportionallyUpOrDown
+            btn.image = nil
             btn.target = self
             btn.action = #selector(statusItemClicked(_:))
         }
@@ -278,25 +267,20 @@ final class PetWindowController: NSObject {
 
     private func updateStatusBarTitle() {
         guard let btn = statusItem.button else { return }
-        if btn.image == nil, let icon = statusBarIconImage {
-            btn.image = icon
-        }
-        btn.imagePosition = .imageLeading
-        btn.imageScaling = .scaleProportionallyUpOrDown
-
+        btn.image = nil
         let store = PetStore.shared
         let urgents = store.urgentHarnesses
         let st = store.currentState
         if !urgents.isEmpty {
-            btn.title = " 🟠 \(st.harness.shortName)"
+            btn.title = "🟠 \(st.harness.shortName)"
         } else if st.phase == .completed {
-            btn.title = " 🟢 \(st.harness.shortName)"
+            btn.title = "🟢 \(st.harness.shortName)"
         } else if st.phase == .working {
-            btn.title = " 🔵 \(st.harness.shortName)"
+            btn.title = "🔵 \(st.harness.shortName)"
         } else if st.phase == .error {
-            btn.title = " 🔴 \(st.harness.shortName)"
+            btn.title = "🔴 \(st.harness.shortName)"
         } else {
-            btn.title = " CuePet"
+            btn.title = "🐾 Pet"
         }
         btn.toolTip = "CuePet · AI 任务进度通知桌宠（Antigravity / DSH / GLM / GPT / Claude）"
     }
