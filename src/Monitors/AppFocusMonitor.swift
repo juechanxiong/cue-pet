@@ -4,7 +4,7 @@ import Foundation
 
 /// Tracks which of the 5 supported AI Harness apps the user clicks on or switches to.
 /// Guarantees direct O(1) transitions with ZERO intermediate mascot flashes:
-/// - Never fires while a HarnessPet menu is open (or within 350ms after closing).
+/// - Never fires while a CuePet menu is open (or within 350ms after closing).
 /// - Never fires on rightMouseDown.
 /// - Coalesces rapid macOS Space / AltTab / window-activation bursts via a single cancellable
 ///   DispatchWorkItem so intermediate apps are NEVER rendered.
@@ -53,7 +53,7 @@ final class AppFocusMonitor {
             }
         }
 
-        // Listen to external LEFT clicks (never right-clicks, never clicks inside HarnessPet):
+        // Listen to external LEFT clicks (never right-clicks, never clicks inside CuePet):
         // - leftMouseDown switches mascot focus on the very next main-queue turn (0ms delay).
         // - leftMouseUp acknowledges/dismisses completed or error bubbles for the clicked visible session
         //   (both immediately at +35ms when clicking inside an already-open session, and at +190ms/+420ms/+750ms
@@ -220,7 +220,7 @@ final class AppFocusMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
-    /// Returns the owner PID of the TOPMOST visible real window (`layer >= 0`, excluding HarnessPet itself
+    /// Returns the owner PID of the TOPMOST visible real window (`layer >= 0`, excluding CuePet itself
     /// and macOS full-screen pass-through desktop/notification/dock canvases) at `loc`.
     private func topmostWindowPID(at loc: CGPoint) -> pid_t? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {

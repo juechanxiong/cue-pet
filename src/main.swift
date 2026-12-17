@@ -23,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Configure clickable macOS notification banners & log Accessibility status on launch
         SoundManager.shared.configureNotifications()
+        _ = SpriteManager.shared
+        LaunchAgentHelper.migrateLegacyPlistIfNeeded()
         SessionNavigator.shared.logStartupStatus()
 
         let wc = PetWindowController()
@@ -45,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 harness: initial,
                 phase: .completed,
                 sessionId: "startup-ready",
-                title: "多 Harness 任务桌宠已就绪",
+                title: "CuePet 已就绪",
                 detail: "支持鼠标聚焦切换 · 后台运行/需输入自动高优接管",
                 eventId: "startup-\(Int(Date().timeIntervalSince1970))",
                 silent: true

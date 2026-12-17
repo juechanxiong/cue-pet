@@ -88,7 +88,7 @@ All character sprites under `assets/sprites/` are **explicitly excluded from thi
   - `assets/sounds/approve_wait.wav` — Twin miniature ribbon/collar-bell celesta tinkles with warm bubble undertones (`E6+B6 / E5` → `A6+E7 / A5`, `"Chirin-chirin~"` permission prompt)
   - `assets/sounds/error_alert.wav` — Soft ocarina/pudding chibi pouty pitch droop with gentle vibrato (`E5 → D5`, `C5 → G4`, `"Puu~un…"` non-jarring error cue)
 - **Provenance & License**: All 4 `.wav` files in `assets/sounds/` are **100% original mathematically synthesized audio** generated from pure additive/FM waveform equations (`48 kHz`, 16-bit signed stereo PCM, smooth raised-cosine envelopes, zero external samples or third-party recordings) and are licensed under this repository's **[MIT License](LICENSE)**.
-- **Native Fallback & Hot-Swap Support**: CuePet (`HarnessPet.app`) does not depend on bundled `.wav` files to build or run — if absent, `SoundAndNotify.swift` automatically falls back to built-in macOS system alert sounds (`NSSound`), and users can replace all cues at any time via `~/.harness-pet/sounds/`.
+- **Native Fallback & Hot-Swap Support**: CuePet (`CuePet.app`) does not depend on bundled `.wav` files to build or run — if absent, `SoundAndNotify.swift` automatically falls back to built-in macOS system alert sounds (`NSSound`), and users can replace all cues at any time via `~/.harness-pet/sounds/`.
 
 ---
 

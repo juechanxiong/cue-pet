@@ -111,21 +111,26 @@ final class SoundManager: NSObject, UNUserNotificationCenterDelegate {
         let fm = FileManager.default
         let dir = customSoundsDirectory
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        writeUsageGuideIfNeeded(in: dir)
+        return dir
+    }
 
+    private func writeUsageGuideIfNeeded(in dir: URL) {
         let guideURL = dir.appendingPathComponent(Self.usageGuideFileName)
         let guideText = Self.buildUsageGuideText()
-        if let existing = try? String(contentsOf: guideURL, encoding: .utf8), existing == guideText {
-            return dir
+        if let existing = try? String(contentsOf: guideURL, encoding: .utf8),
+           !existing.contains("HarnessPet"),
+           existing == guideText {
+            return
         }
         try? guideText.write(to: guideURL, atomically: true, encoding: .utf8)
-        return dir
     }
 
     private static func buildUsageGuideText() -> String {
         let exts = supportedExtensions.joined(separator: " / ")
         return """
-        HarnessPet 自定义提示音使用说明
-        ================================
+        CuePet 自定义提示音使用说明
+        ============================
 
         支持格式：\(exts)（无需重启，上传或放入文件后立即生效）
 
@@ -268,7 +273,7 @@ final class SoundManager: NSObject, UNUserNotificationCenterDelegate {
             Bundle.main.resourceURL?.appendingPathComponent("sounds/\(defaultName)"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
                 .appendingPathComponent("assets/sounds/\(defaultName)"),
-            URL(fileURLWithPath: "/Applications/HarnessPet.app/Contents/Resources/sounds/\(defaultName)"),
+            URL(fileURLWithPath: "/Applications/CuePet.app/Contents/Resources/sounds/\(defaultName)"),
         ].compactMap { $0 }
 
         return candidates.first { url in

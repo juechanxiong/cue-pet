@@ -24,6 +24,13 @@ final class PetWindowController: NSObject {
     private var globalMoveMonitor: Any?
     private var localMoveMonitor: Any?
     private var screenObserver: NSObjectProtocol?
+    private lazy var statusBarIconImage: NSImage? = {
+        let raw = NSImage(named: "AppIcon") ?? NSApp.applicationIconImage
+        guard let icon = raw?.copy() as? NSImage else { return nil }
+        icon.size = NSSize(width: 18, height: 18)
+        icon.isTemplate = false
+        return icon
+    }()
 
     override init() {
         let canvas = SpriteCanvasView(frame: NSRect(origin: .zero, size: NSSize(width: 96, height: 124)))
@@ -245,11 +252,16 @@ final class PetWindowController: NSObject {
     }
 
     private func setupStatusItem() {
-        updateStatusBarTitle()
         if let btn = statusItem.button {
+            if let icon = statusBarIconImage {
+                btn.image = icon
+            }
+            btn.imagePosition = .imageLeading
+            btn.imageScaling = .scaleProportionallyUpOrDown
             btn.target = self
             btn.action = #selector(statusItemClicked(_:))
         }
+        updateStatusBarTitle()
     }
 
     @objc private func statusItemClicked(_ sender: Any?) {
@@ -266,21 +278,27 @@ final class PetWindowController: NSObject {
 
     private func updateStatusBarTitle() {
         guard let btn = statusItem.button else { return }
+        if btn.image == nil, let icon = statusBarIconImage {
+            btn.image = icon
+        }
+        btn.imagePosition = .imageLeading
+        btn.imageScaling = .scaleProportionallyUpOrDown
+
         let store = PetStore.shared
         let urgents = store.urgentHarnesses
         let st = store.currentState
         if !urgents.isEmpty {
-            btn.title = "🟠 \(st.harness.shortName)"
+            btn.title = " 🟠 \(st.harness.shortName)"
         } else if st.phase == .completed {
-            btn.title = "🟢 \(st.harness.shortName)"
+            btn.title = " 🟢 \(st.harness.shortName)"
         } else if st.phase == .working {
-            btn.title = "🔵 \(st.harness.shortName)"
+            btn.title = " 🔵 \(st.harness.shortName)"
         } else if st.phase == .error {
-            btn.title = "🔴 \(st.harness.shortName)"
+            btn.title = " 🔴 \(st.harness.shortName)"
         } else {
-            btn.title = "🐾 Pet"
+            btn.title = " CuePet"
         }
-        btn.toolTip = "AI 桌宠任务通知（Antigravity / DSH / GLM / GPT / Claude）"
+        btn.toolTip = "CuePet · AI 任务进度通知桌宠（Antigravity / DSH / GLM / GPT / Claude）"
     }
 
     private func syncUI() {
@@ -610,7 +628,7 @@ final class PetWindowController: NSObject {
         menu.autoenablesItems = false
 
         // Section 1: Live status of all 5 harnesses
-        let header = NSMenuItem(title: "监控中的 Harness（点击切换形象）", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: "CuePet · 监控中的 Harness（点击切换形象）", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
 
@@ -694,7 +712,7 @@ final class PetWindowController: NSObject {
             axGrant.target = self
             menu.addItem(axGrant)
 
-            let relaunchItem = NSMenuItem(title: "🔄 重启桌宠（授权后点此立即生效）", action: #selector(relaunchApp), keyEquivalent: "")
+            let relaunchItem = NSMenuItem(title: "🔄 重启 CuePet（授权后点此立即生效）", action: #selector(relaunchApp), keyEquivalent: "")
             relaunchItem.target = self
             menu.addItem(relaunchItem)
         }
@@ -759,7 +777,7 @@ final class PetWindowController: NSObject {
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出桌宠", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 CuePet", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -1544,6 +1562,17 @@ enum LaunchAgentHelper {
     private static var legacyPlistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+
+    static func migrateLegacyPlistIfNeeded() {
+        guard FileManager.default.fileExists(atPath: legacyPlistURL.path),
+              let execPath = Bundle.main.executablePath,
+              execPath.hasPrefix("/Applications/CuePet.app/"),
+              let text = try? String(contentsOf: legacyPlistURL, encoding: .utf8),
+              text.contains("HarnessPet.app") else {
+            return
+        }
+        enableLegacyPlistFallback()
     }
 
     static func removeStalePlist() {

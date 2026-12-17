@@ -9,7 +9,7 @@ for arg in "$@"; do
       ;;
     -h|--help)
       echo "Usage: ./build.sh [--no-launch]"
-      echo "  --no-launch   Build, sign, and install /Applications/HarnessPet.app without launching it"
+      echo "  --no-launch   Build, sign, and install /Applications/CuePet.app without launching it"
       exit 0
       ;;
     *)
@@ -25,7 +25,7 @@ if ! command -v swiftc >/dev/null 2>&1; then
 fi
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="HarnessPet"
+APP_NAME="CuePet"
 BUILD_DIR="$ROOT/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 INSTALL_APP="/Applications/${APP_NAME}.app"
@@ -231,7 +231,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleExecutable</key>
-  <string>HarnessPet</string>
+  <string>CuePet</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIconName</key>
@@ -241,9 +241,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>HarnessPet</string>
+  <string>CuePet</string>
   <key>CFBundleDisplayName</key>
-  <string>AI 任务桌宠</string>
+  <string>CuePet</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -295,8 +295,12 @@ fi
 
 echo "==> 3. Installing to ${INSTALL_APP}..."
 pkill -x "${APP_NAME}" >/dev/null 2>&1 || true
+pkill -x "HarnessPet" >/dev/null 2>&1 || true
+rm -rf "/Applications/HarnessPet.app"
 rm -rf "$INSTALL_APP"
 cp -R "$APP_BUNDLE" "$INSTALL_APP"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALL_APP" >/dev/null 2>&1 || true
+touch "$INSTALL_APP"
 
 echo "==> 4. Installing Antigravity global hook plugin -> ${AGY_PLUGIN_DST}..."
 mkdir -p "$AGY_PLUGIN_DST/hooks"

@@ -35,7 +35,7 @@ labels: ["bug"]
   <!-- 运行 grep "startup " ~/.harness-pet/navigator.log | tail -n 1 查看 -->
   - [ ] `axTrusted=true`
   - [ ] `axTrusted=false`
-- **代码签名验证**（运行 `codesign -dvv /Applications/HarnessPet.app 2>&1 | grep Authority`）：
+- **代码签名验证**（运行 `codesign -dvv /Applications/CuePet.app 2>&1 | grep Authority`）：
   - 输出：
 
 ## 4. 脱敏后的 `navigator.log` 日志片段（Redacted Log Excerpt）

@@ -37,7 +37,7 @@
 git clone https://github.com/juechanxiong/cue-pet.git && cd cue-pet && ./build.sh
 ```
 
-> **CI / 无头构建选项**：如果只需编译、签名并安装到 `/Applications/HarnessPet.app` 而不自动拉起桌面进程，可附加 `--no-launch` 参数：
+> **CI / 无头构建选项**：如果只需编译、签名并安装到 `/Applications/CuePet.app` 而不自动拉起桌面进程，可附加 `--no-launch` 参数：
 > ```bash
 > ./build.sh --no-launch
 > ```
@@ -52,7 +52,7 @@ git clone https://github.com/juechanxiong/cue-pet.git && cd cue-pet && ./build.s
 ### 首次一次性辅助功能（Accessibility）权限设置
 
 1. 首次启动后，右键桌宠（或点击顶部状态栏图标）→ 点击 **「授予辅助功能权限（用于精准跳回会话）…」**。
-2. 系统会自动跳转到 **`系统设置 → 隐私与安全性 → 辅助功能`**，在列表中找到并开启 **HarnessPet**（`/Applications/HarnessPet.app`，显示名 `AI 任务桌宠`）。
+2. 系统会自动跳转到 **`系统设置 → 隐私与安全性 → 辅助功能`**，在列表中找到并开启 **CuePet**（`/Applications/CuePet.app`）。
    - *提示*：如果此前安装过旧签名版本，建议先选中旧条目点 `-` 移除，再重新开启一次。
 3. 开启后可通过以下命令确认最新启动记录显示 `axTrusted=true`：
    ```bash
@@ -62,7 +62,7 @@ git clone https://github.com/juechanxiong/cue-pet.git && cd cue-pet && ./build.s
 ### 一行卸载命令
 
 ```bash
-pkill -x HarnessPet; rm -rf /Applications/HarnessPet.app ~/.gemini/config/plugins/harness-pet-bridge ~/.harness-pet
+pkill -x CuePet; rm -rf /Applications/CuePet.app ~/.gemini/config/plugins/harness-pet-bridge ~/.harness-pet
 ```
 
 > 如需保留你在 `~/.harness-pet/sprites/` 和 `~/.harness-pet/sounds/` 中配置好的自定义皮肤与音效，把命令末尾的 `~/.harness-pet` 去掉即可。
@@ -137,7 +137,7 @@ swift tools/chroma_cutout.swift /path/to/greenscreen.png ~/.harness-pet/sprites/
    - **角色 + 状态专属**：`<harness>_<cue>.<ext>`（例如 `dsh_task_done.mp3`、`claude_approve_wait.m4a`）
    - **角色通用**：`<harness>.<ext>`（`antigravity` / `dsh` / `glm` / `gpt` / `claude`，例如 `dsh.mp3`）
    - **全局状态**：`task_done.<ext>`、`ask_input.<ext>`、`approve_wait.<ext>`、`error_alert.<ext>`
-   - **内置默认音效（100% 原创 MIT 萌系合成音效）**：`HarnessPet.app` 捆绑 4 段契合淡彩 Q 版画风的原创纯数学合成 `.wav`（`task_done.wav` 星光八音盒完成音 / `ask_input.wav` Q 弹气泡提问音 / `approve_wait.wav` 小铃铛轻摇提醒音 / `error_alert.wav` 软萌小泄气音）及系统回退音效
+   - **内置默认音效（100% 原创 MIT 萌系合成音效）**：`CuePet.app` 捆绑 4 段契合淡彩 Q 版画风的原创纯数学合成 `.wav`（`task_done.wav` 星光八音盒完成音 / `ask_input.wav` Q 弹气泡提问音 / `approve_wait.wav` 小铃铛轻摇提醒音 / `error_alert.wav` 软萌小泄气音）及系统回退音效
 
 ## 可选：为 Claude Code CLI 接入即时 Hook
 

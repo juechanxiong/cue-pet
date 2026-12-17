@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Optional Claude Code Hook -> HarnessPet bridge.
+Optional Claude Code Hook -> CuePet bridge.
 Supports Stop, Notification, PermissionRequest, PreToolUse, PostToolUse, UserPromptSubmit events in ~/.claude/settings.json.
 """
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Antigravity Lifecycle Hook -> HarnessPet local event bridge.
+Antigravity Lifecycle Hook -> CuePet local event bridge.
 Appends lightweight JSON lines into ~/.harness-pet/events.jsonl.
 Never blocks or disrupts the agent loop.
 """

@@ -41,6 +41,8 @@ final class SessionNavigator {
         "claude code",
         "claude desktop",
         "anthropic",
+        "cuepet",
+        "cue-pet",
         "harnesspet",
         // Generic fallback & welcome titles
         "antigravity 会话",
@@ -59,6 +61,7 @@ final class SessionNavigator {
         "claude 会话",
         "claude 对话",
         "claude 桌面会话",
+        "cuepet 已就绪",
         "多 harness 任务桌宠已就绪",
         // Generic sidebar action labels
         "new chat",

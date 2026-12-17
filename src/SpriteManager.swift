@@ -42,7 +42,13 @@ final class SpriteManager {
 
     private let workQueue = DispatchQueue(label: "com.agy.harnesspet.sprite-cutout", qos: .userInitiated)
 
-    private init() {}
+    private init() {
+        let existingGuide = customSpritesDirectory.appendingPathComponent("使用说明.txt")
+        if let text = try? String(contentsOf: existingGuide, encoding: .utf8),
+           text.contains("HarnessPet") {
+            _ = ensureCustomSpritesFolder()
+        }
+    }
 
     var customSpritesDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".harness-pet/sprites", isDirectory: true)
@@ -53,10 +59,11 @@ final class SpriteManager {
         let dir = customSpritesDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let readmeURL = dir.appendingPathComponent("使用说明.txt")
-        if !FileManager.default.fileExists(atPath: readmeURL.path) {
+        let existing = try? String(contentsOf: readmeURL, encoding: .utf8)
+        if existing == nil || existing?.contains("HarnessPet") == true {
             let guide = """
-            HarnessPet 自定义角色皮肤目录（~/.harness-pet/sprites/）
-            ========================================================
+            CuePet 自定义角色皮肤目录（~/.harness-pet/sprites/）
+            ====================================================
 
             推荐方式（零命令行、无需手动改名）：
             右键点击桌宠（或顶部状态栏图标）→「自定义角色皮肤…」→ 选择角色 →「上传图片（智能抠图 · 推荐）…」。
