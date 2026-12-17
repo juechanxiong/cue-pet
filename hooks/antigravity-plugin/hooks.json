@@ -1,0 +1,49 @@
+{
+  "harness-pet-notifier": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 ./hooks/notify_pet.py",
+        "timeout": 3
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 ./hooks/notify_pet.py",
+        "timeout": 3
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 ./hooks/notify_pet.py",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 ./hooks/notify_pet.py",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 ./hooks/notify_pet.py",
+        "timeout": 3
+      }
+    ]
+  }
+}

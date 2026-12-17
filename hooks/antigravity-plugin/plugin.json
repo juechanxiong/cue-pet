@@ -1,0 +1,6 @@
+{
+  "name": "harness-pet-bridge",
+  "displayName": "Harness Pet Notifier Bridge",
+  "version": "1.0.0",
+  "description": "将 Antigravity 的任务进展、提问等待与完成状态实时推送到本地桌面宠物（HarnessPet），不干预任何工具权限策略。"
+}

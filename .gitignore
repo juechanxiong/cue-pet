@@ -1,0 +1,28 @@
+# Build outputs & app bundles
+build/
+.build/
+*.app/
+*.dSYM/
+
+# Swift / Xcode
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserdata
+
+# Code signing & local credentials (never commit keys or certificates)
+*.p12
+*.pem
+*.crt
+*.key
+*.keychain*
+.env*
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS Finder metadata
+.DS_Store
+._*

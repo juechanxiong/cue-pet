@@ -1,0 +1,1209 @@
+import AppKit
+import Foundation
+import SQLite3
+
+/// Monitors GPT / Codex (ChatGPT.app + Codex CLI/Desktop, BOTH local & cloud/durable/Work modes) via:
+/// 1) Incremental tailing of ~/Library/Logs/com.openai.codex/YYYY/MM/DD/codex-desktop-*.log
+///    ([desktop-notifications] received turn-complete / show notification kind=turn-complete|question|approval)
+/// 2) ~/.codex/sqlite/codex.db (`local_thread_catalog` for titles & prefix matching + `active_chat_turns` for live ChatGPT streaming turns)
+/// 3) Incremental byte-offset tailing of ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl (local Codex CLI/Desktop tool progress)
+/// 4) ~/.codex/state_5.sqlite (legacy title fallback) & ~/.codex/logs_2.sqlite (local app-server approvals/input)
+final class CodexMonitor {
+    private struct FileOffset {
+        var reader: LineBufferedTailReader
+        var threadId: String
+        var mutedHeartbeatTurnId: String?
+        var pendingInputCallId: String?
+    }
+
+    private struct ChatGPTThreadMeta {
+        let prefixEpoch: UInt32
+        let threadId: String
+        let title: String
+    }
+
+    private struct ActiveChatTurnTrack {
+        let observedMs: Int64
+        var emittedSessionId: String
+    }
+
+    private let queue = DispatchQueue(label: "com.agy.harnesspet.codex")
+    private let codexHome: URL
+    private let sessionsDir: URL
+    private let desktopLogsDir: URL
+    private let codexDBPath: String
+    private let stateDBPath: String
+    private let logsDBPath: String
+    private var timer: DispatchSourceTimer?
+    private var fileOffsets: [String: FileOffset] = [:]
+    private var desktopLogReaders: [String: LineBufferedTailReader] = [:]
+    private var cachedRollouts: [URL] = []
+    private var cachedDesktopLogs: [URL] = []
+    private var lastDirScanAt: Date = .distantPast
+    private var threadTitles: [String: String] = [:]
+    private var threadAsyncStatuses: [String: Int] = [:]
+    private var codexCatalogIds: Set<String> = []
+    private var chatgptThreads: [ChatGPTThreadMeta] = []
+    private var durableToChatGPT: [String: String] = [:]
+    private var activeChatTurns: [String: ActiveChatTurnTrack] = [:]
+    private var currentLoadedConvId: String = ""
+    private var localWorkRouteActive: Bool = false
+    private var activeWorkSessionId: String = ""
+    private var workRouteGeneration: UInt64 = 0
+    private var recentCompletedAt: [String: Date] = [:]
+    private var recentPromptAt: [String: Date] = [:]
+    private var lastLogRowId: Int64 = -1
+    private var initialized = false
+
+    init() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let envHome = ProcessInfo.processInfo.environment["CODEX_HOME"]
+        self.codexHome = envHome.map { URL(fileURLWithPath: $0) } ?? home.appendingPathComponent(".codex", isDirectory: true)
+        self.sessionsDir = codexHome.appendingPathComponent("sessions", isDirectory: true)
+        self.desktopLogsDir = home.appendingPathComponent("Library/Logs/com.openai.codex", isDirectory: true)
+        self.codexDBPath = codexHome.appendingPathComponent("sqlite/codex.db").path
+        self.stateDBPath = codexHome.appendingPathComponent("state_5.sqlite").path
+        self.logsDBPath = codexHome.appendingPathComponent("logs_2.sqlite").path
+    }
+
+    func start() {
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.7, repeating: 1.0, leeway: .milliseconds(250))
+        t.setEventHandler { [weak self] in
+            self?.poll()
+        }
+        t.resume()
+        self.timer = t
+    }
+
+    func stop() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    private func poll() {
+        let asyncCompletions = refreshThreadCatalog(emitAsyncTransitions: initialized)
+        let now = Date()
+        if !initialized || now.timeIntervalSince(lastDirScanAt) >= 4.0 {
+            cachedRollouts = findRecentRollouts(limit: 12)
+            cachedDesktopLogs = findRecentDesktopLogs(limit: 10)
+            lastDirScanAt = now
+        }
+        let recentRollouts = cachedRollouts
+        let recentDesktopLogs = cachedDesktopLogs
+
+        if !initialized {
+            for f in recentRollouts {
+                fileOffsets[f.path] = FileOffset(
+                    reader: LineBufferedTailReader(url: f, startAtEnd: true),
+                    threadId: inferThreadId(from: f.lastPathComponent)
+                )
+            }
+            for logURL in recentDesktopLogs {
+                desktopLogReaders[logURL.path] = LineBufferedTailReader(url: logURL, startAtEnd: true)
+            }
+            if let initialTurns = queryActiveChatTurns() {
+                var seeded: [String: ActiveChatTurnTrack] = [:]
+                for (tid, ms) in initialTurns {
+                    let resolved = resolveThreadInfo(rawId: tid)
+                    seeded[tid] = ActiveChatTurnTrack(observedMs: ms, emittedSessionId: resolved.sessionId)
+                }
+                activeChatTurns = seeded
+            }
+            lastLogRowId = queryMaxLogRowId()
+            initialized = true
+            return
+        }
+
+        // 0) Unloaded background ChatGPT async turns that transitioned to status=3/4 in codex.db
+        handleAsyncTransitions(asyncCompletions)
+
+        // 1) Local Codex rollout JSONL tailing (1s stat/tail on cached recent files)
+        for f in recentRollouts {
+            var track = fileOffsets[f.path] ?? FileOffset(
+                reader: LineBufferedTailReader(url: f, startAtEnd: false),
+                threadId: inferThreadId(from: f.lastPathComponent)
+            )
+            let lines = track.reader.readNewLines(from: f)
+            if !lines.isEmpty {
+                processRolloutLines(lines, track: &track)
+            }
+            fileOffsets[f.path] = track
+        }
+
+        // 2) ChatGPT.app / Codex Desktop unified notification logs (covers durable/cloud/Work + local)
+        for logURL in recentDesktopLogs {
+            let reader = desktopLogReaders[logURL.path] ?? LineBufferedTailReader(url: logURL, startAtEnd: false)
+            desktopLogReaders[logURL.path] = reader
+            let lines = reader.readNewLines(from: logURL)
+            if !lines.isEmpty {
+                processDesktopLogLines(lines)
+            }
+        }
+
+        // 3) ChatGPT.app live active_chat_turns table (covers standard cloud chats that don't emit durable turn-complete logs)
+        pollActiveChatTurns()
+
+        // 4) Local app-server SQLite logs (approval / request_user_input)
+        pollLogsDatabase()
+    }
+
+    private func emit(
+        phase: TaskPhase,
+        sessionId: String,
+        title: String = "",
+        detail: String = "",
+        eventId: String? = nil,
+        isProgressUpdate: Bool = false,
+        replacesSessionIds: [String] = [],
+        silent: Bool = false
+    ) {
+        PetStore.shared.ingest(
+            harness: .gpt,
+            hostHarness: .gpt,
+            phase: phase,
+            sessionId: sessionId,
+            title: title,
+            detail: detail,
+            eventId: eventId,
+            isProgressUpdate: isProgressUpdate,
+            replacesSessionIds: replacesSessionIds,
+            silent: silent
+        )
+    }
+
+    private func processRolloutLines(_ lines: [String], track: inout FileOffset) {
+        let resolved = resolveThreadInfo(rawId: track.threadId)
+        let muteHeartbeats = PetStore.shared.settings.muteCodexHeartbeats
+
+        for rawLine in lines where !rawLine.isEmpty {
+            guard let d = rawLine.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
+            let type = (obj["type"] as? String) ?? ""
+            let payload = (obj["payload"] as? [String: Any]) ?? [:]
+            let pType = (payload["type"] as? String) ?? ""
+            let ordinal = obj["ordinal"] as? Int ?? 0
+
+            if type == "event_msg" {
+                switch pType {
+                case "task_started":
+                    let attr = payload["turn_attribution"] as? [String: Any]
+                    let trigger = ((attr?["turn_trigger"] as? String) ?? "").lowercased()
+                    let turnId = (attr?["turn_id"] as? String) ?? ""
+                    if muteHeartbeats && (trigger.contains("automation") || trigger.contains("heartbeat")) {
+                        track.mutedHeartbeatTurnId = turnId
+                        continue
+                    }
+                    track.mutedHeartbeatTurnId = nil
+                    track.pendingInputCallId = nil
+                    clearRecentCompleted(rawId: track.threadId, canonicalId: resolved.sessionId)
+                    emit(
+                        phase: .working,
+                        sessionId: resolved.sessionId,
+                        title: resolved.title,
+                        detail: "GPT / Codex 开始执行任务…"
+                    )
+
+                case "task_complete":
+                    let turnId = (payload["turn_id"] as? String) ?? ""
+                    if let muted = track.mutedHeartbeatTurnId, !muted.isEmpty && muted == turnId {
+                        track.mutedHeartbeatTurnId = nil
+                        continue
+                    }
+                    track.pendingInputCallId = nil
+                    let err = payload["error"]
+                    if err != nil && !(err is NSNull) {
+                        emit(
+                            phase: .error,
+                            sessionId: resolved.sessionId,
+                            title: resolved.title,
+                            detail: "任务执行出错，请回 Codex 查看",
+                            eventId: "codex-err-\(track.threadId)-\(ordinal)"
+                        )
+                    } else {
+                        let lastMsg = (payload["last_agent_message"] as? String) ?? ""
+                        let detail = lastMsg.isEmpty ? "本轮任务已完成，点击切回 GPT / Codex" : lastMsg.truncated(75)
+                        let eventId = "codex-done-\(track.threadId)-\(turnId.isEmpty ? String(ordinal) : turnId)"
+                        markCompleted(rawId: track.threadId, canonicalId: resolved.sessionId)
+                        emit(
+                            phase: .completed,
+                            sessionId: resolved.sessionId,
+                            title: resolved.title,
+                            detail: detail,
+                            eventId: eventId
+                        )
+                    }
+
+                case "turn_aborted":
+                    track.pendingInputCallId = nil
+                    emit(
+                        phase: .idle,
+                        sessionId: resolved.sessionId,
+                        title: resolved.title,
+                        detail: ""
+                    )
+
+                case "error":
+                    emit(
+                        phase: .error,
+                        sessionId: resolved.sessionId,
+                        title: resolved.title,
+                        detail: (payload["message"] as? String)?.truncated(75) ?? "Codex 执行报错",
+                        eventId: "codex-errm-\(track.threadId)-\(ordinal)"
+                    )
+
+                default:
+                    break
+                }
+            } else if type == "response_item" {
+                if pType == "function_call" || pType == "custom_tool_call" {
+                    let name = (payload["name"] as? String) ?? ""
+                    let callId = (payload["call_id"] as? String) ?? (payload["id"] as? String) ?? "\(ordinal)"
+                    if name == "request_user_input" || name == "request_user_input_async" || name == "ask_user_question" {
+                        track.pendingInputCallId = callId
+                        let qDetail = extractCodexQuestion(payload["arguments"] ?? payload["input"])
+                        markPrompted(rawId: track.threadId, canonicalId: resolved.sessionId)
+                        emit(
+                            phase: .needsInput,
+                            sessionId: resolved.sessionId,
+                            title: resolved.title,
+                            detail: qDetail.isEmpty ? "GPT / Codex 正在等待你的输入" : "提问：\(qDetail)",
+                            eventId: "codex-ask-\(callId)"
+                        )
+                    } else if !name.isEmpty && track.mutedHeartbeatTurnId == nil {
+                        emit(
+                            phase: .working,
+                            sessionId: resolved.sessionId,
+                            title: resolved.title,
+                            detail: "正在执行工具: \(name)",
+                            isProgressUpdate: true,
+                            replacesSessionIds: [track.threadId]
+                        )
+                    }
+                } else if pType == "function_call_output" || pType == "custom_tool_call_output" {
+                    let callId = (payload["call_id"] as? String) ?? ""
+                    if let pending = track.pendingInputCallId, (callId.isEmpty || callId == pending) {
+                        track.pendingInputCallId = nil
+                        emit(
+                            phase: .working,
+                            sessionId: resolved.sessionId,
+                            title: resolved.title,
+                            detail: "已收到输入，继续执行中…"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Unified ChatGPT.app / Codex Desktop Log Tailing
+
+    private func processDesktopLogLines(_ lines: [String]) {
+        for line in lines where !line.isEmpty {
+            // A) Track active ChatGPT route & Work turn start/cancel (`IAB_LIFECYCLE`)
+            if line.contains("IAB_LIFECYCLE") {
+                if line.contains("ownerRoutePath=") {
+                    let rawRoute = extractKV(from: line, key: "ownerRoutePath")
+                    let decodedRoute = rawRoute.removingPercentEncoding ?? rawRoute
+                    if decodedRoute.hasPrefix("/c/") {
+                        var convPart = String(decodedRoute.dropFirst(3))
+                        if let cut = convPart.firstIndex(where: { $0 == "?" || $0 == "#" || $0 == "/" }) {
+                            convPart = String(convPart[..<cut])
+                        }
+                        if !convPart.isEmpty && !convPart.hasPrefix("local-chatgpt:") && !convPart.hasPrefix("client-new-thread:") {
+                            currentLoadedConvId = convPart
+                            if localWorkRouteActive {
+                                handleAsyncTransitions(refreshThreadCatalog(emitAsyncTransitions: true))
+                                let prevWorkSid = activeWorkSessionId
+                                let resolved = resolveThreadInfo(rawId: convPart)
+                                activeWorkSessionId = resolved.sessionId
+                                clearRecentCompleted(rawId: convPart, canonicalId: resolved.sessionId)
+                                var aliases = ["gpt-work-active", convPart]
+                                if !prevWorkSid.isEmpty { aliases.append(prevWorkSid) }
+                                emit(
+                                    phase: .working,
+                                    sessionId: resolved.sessionId,
+                                    title: resolved.title,
+                                    detail: "GPT 正在思考与回复中…",
+                                    replacesSessionIds: aliases
+                                )
+                            }
+                        } else {
+                            // `local-chatgpt:*` or `client-new-thread:*` transient pre-assignment route
+                            currentLoadedConvId = ""
+                        }
+                    } else if !decodedRoute.isEmpty {
+                        // Navigated away from `/c/<id>` (e.g. `ownerRoutePath=/` New Chat or `/settings/...`):
+                        // clear `currentLoadedConvId` so a subsequent new chat never re-marks the previous conversation `.working`!
+                        currentLoadedConvId = ""
+                    }
+                } else if line.contains("prepared local Work session route") {
+                    localWorkRouteActive = true
+                    workRouteGeneration &+= 1
+                    if !currentLoadedConvId.isEmpty {
+                        let prevWorkSid = activeWorkSessionId
+                        let resolved = resolveThreadInfo(rawId: currentLoadedConvId)
+                        activeWorkSessionId = resolved.sessionId
+                        clearRecentCompleted(rawId: currentLoadedConvId, canonicalId: resolved.sessionId)
+                        var aliases = ["gpt-work-active", currentLoadedConvId]
+                        if !prevWorkSid.isEmpty && prevWorkSid != resolved.sessionId {
+                            if prevWorkSid == "gpt-work-active" { aliases.append(prevWorkSid) }
+                        }
+                        emit(
+                            phase: .working,
+                            sessionId: resolved.sessionId,
+                            title: resolved.title,
+                            detail: "GPT 正在思考与回复中…",
+                            replacesSessionIds: aliases
+                        )
+                    } else {
+                        activeWorkSessionId = "gpt-work-active"
+                        emit(
+                            phase: .working,
+                            sessionId: "gpt-work-active",
+                            title: "GPT / ChatGPT",
+                            detail: "GPT 正在思考与回复中…"
+                        )
+                    }
+                } else if line.contains("canceled local Work session route") {
+                    localWorkRouteActive = false
+                    let endedWorkSid = activeWorkSessionId
+                    let endedGen = workRouteGeneration
+                    activeWorkSessionId = ""
+                    emit(phase: .idle, sessionId: "gpt-work-active", silent: true)
+
+                    // Safety-net relaxation when a Work route is cancelled/aborted by the user (or finishes without a
+                    // matching `turn-complete` ID): wait 1.2s for any trailing `turn-complete` / `refetch_completed`,
+                    // then clear any stranded `.working` state on `endedWorkSid`.
+                    if !endedWorkSid.isEmpty && endedWorkSid != "gpt-work-active" {
+                        queue.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                            guard let self = self else { return }
+                            guard !self.localWorkRouteActive, self.workRouteGeneration == endedGen else { return }
+                            guard !self.wasRecentlyCompleted(rawId: endedWorkSid, canonicalId: endedWorkSid, within: 15.0) else { return }
+                            let stillStreaming = self.activeChatTurns.contains {
+                                $0.key == endedWorkSid || $0.value.emittedSessionId == endedWorkSid
+                            }
+                            guard !stillStreaming else { return }
+                            DispatchQueue.main.async {
+                                let stuckWorking = PetStore.shared.sessions.values.contains {
+                                    $0.hostHarness == .gpt && $0.sessionId == endedWorkSid && $0.phase == .working
+                                }
+                                if stuckWorking {
+                                    PetStore.shared.ingest(
+                                        harness: .gpt,
+                                        hostHarness: .gpt,
+                                        phase: .idle,
+                                        sessionId: endedWorkSid,
+                                        silent: true
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+
+            // B) Primary ChatGPT / ChatGPT Work (`tpp`) turn state & completion signal!
+            if line.contains("chatgpt_conversation_refetch_completed") {
+                let reason = extractKV(from: line, key: "reason")
+                let convId = extractKV(from: line, key: "conversationId")
+                let statusAfter = extractKV(from: line, key: "statusAfter")
+                let mappingSize = extractKV(from: line, key: "mappingSize")
+                let snapshotMappingSize = extractKV(from: line, key: "snapshotMappingSize")
+                guard !convId.isEmpty else { continue }
+
+                if statusAfter == "active-tpp-turn" || statusAfter == "streaming" {
+                    handleAsyncTransitions(refreshThreadCatalog(emitAsyncTransitions: true))
+                    let resolved = resolveThreadInfo(rawId: convId)
+                    clearRecentCompleted(rawId: convId, canonicalId: resolved.sessionId)
+                    emit(
+                        phase: .working,
+                        sessionId: resolved.sessionId,
+                        title: resolved.title,
+                        detail: "GPT 正在思考与执行中…",
+                        replacesSessionIds: ["gpt-work-active", convId]
+                    )
+                } else if reason == "explicit_update" {
+                    handleAsyncTransitions(refreshThreadCatalog(emitAsyncTransitions: true))
+                    let resolved = resolveThreadInfo(rawId: convId)
+                    var aliases = ["gpt-work-active", convId]
+                    if activeWorkSessionId == resolved.sessionId || activeWorkSessionId == convId {
+                        activeWorkSessionId = ""
+                    }
+
+                    if statusAfter == "error" {
+                        let ts = Int(Date().timeIntervalSince1970)
+                        emit(
+                            phase: .error,
+                            sessionId: resolved.sessionId,
+                            title: resolved.title,
+                            detail: "GPT 回复执行出错，请切回查看",
+                            eventId: "codex-refetch-err-\(convId)-\(mappingSize)-\(ts)",
+                            replacesSessionIds: aliases
+                        )
+                    } else if statusAfter == "idle" || statusAfter.isEmpty {
+                        for (durId, chatId) in durableToChatGPT where chatId == resolved.sessionId || chatId == convId {
+                            aliases.append(durId)
+                        }
+                        if !wasRecentlyCompleted(rawId: convId, canonicalId: resolved.sessionId, within: 12.0) {
+                            markCompleted(rawId: convId, canonicalId: resolved.sessionId)
+                            let ts = Int(Date().timeIntervalSince1970)
+                            emit(
+                                phase: .completed,
+                                sessionId: resolved.sessionId,
+                                title: resolved.title,
+                                detail: "本轮回复已完成，点击切回 GPT",
+                                eventId: "codex-refetch-done-\(convId)-\(mappingSize)-\(ts)",
+                                replacesSessionIds: aliases
+                            )
+                        } else {
+                            // Reconcile any remaining durable/placeholder `.working` alias silently without double chime
+                            emit(
+                                phase: .completed,
+                                sessionId: resolved.sessionId,
+                                title: resolved.title,
+                                detail: "本轮回复已完成，点击切回 GPT",
+                                replacesSessionIds: aliases,
+                                silent: true
+                            )
+                        }
+                    }
+                } else if statusAfter == "idle" || statusAfter == "error" {
+                    // Background pubsub reconnect (`reason=missed_messages` etc.): if this conversation was tracked
+                    // as `.working` and has now settled to `idle`/`error`, reconcile it so it never stays stuck!
+                    guard !(localWorkRouteActive && (activeWorkSessionId == convId || currentLoadedConvId == convId)) else {
+                        continue
+                    }
+                    handleAsyncTransitions(refreshThreadCatalog(emitAsyncTransitions: true))
+                    let resolved = resolveThreadInfo(rawId: convId)
+                    let grewMessages = !mappingSize.isEmpty && !snapshotMappingSize.isEmpty && mappingSize != snapshotMappingSize
+                    let recentlyDone = wasRecentlyCompleted(rawId: convId, canonicalId: resolved.sessionId, within: 12.0)
+                    DispatchQueue.main.async { [weak self] in
+                        let isStuckWorking = PetStore.shared.sessions.values.contains {
+                            $0.hostHarness == .gpt
+                                && ($0.sessionId == resolved.sessionId || $0.sessionId == convId)
+                                && $0.phase == .working
+                        }
+                        guard isStuckWorking else { return }
+                        if statusAfter == "error" {
+                            let ts = Int(Date().timeIntervalSince1970)
+                            self?.emit(
+                                phase: .error,
+                                sessionId: resolved.sessionId,
+                                title: resolved.title,
+                                detail: "GPT 回复执行出错，请切回查看",
+                                eventId: "codex-refetch-err-\(convId)-\(mappingSize)-\(ts)",
+                                replacesSessionIds: ["gpt-work-active", convId]
+                            )
+                        } else if grewMessages && !recentlyDone {
+                            self?.queue.async {
+                                guard let self = self else { return }
+                                guard !self.wasRecentlyCompleted(rawId: convId, canonicalId: resolved.sessionId, within: 12.0) else { return }
+                                self.markCompleted(rawId: convId, canonicalId: resolved.sessionId)
+                                let ts = Int(Date().timeIntervalSince1970)
+                                self.emit(
+                                    phase: .completed,
+                                    sessionId: resolved.sessionId,
+                                    title: resolved.title,
+                                    detail: "本轮回复已完成，点击切回 GPT",
+                                    eventId: "codex-refetch-reconcile-\(convId)-\(mappingSize)-\(ts)",
+                                    replacesSessionIds: ["gpt-work-active", convId]
+                                )
+                            }
+                        } else {
+                            self?.emit(
+                                phase: .idle,
+                                sessionId: resolved.sessionId,
+                                replacesSessionIds: ["gpt-work-active", convId],
+                                silent: true
+                            )
+                        }
+                    }
+                }
+                continue
+            }
+
+            // C) Codex durable / local agent `[desktop-notifications]` (`turn-complete`, `question`, `approval`)
+            guard line.contains("[desktop-notifications]") else { continue }
+            if line.contains("service starting") || line.contains("ResizeObserver") { continue }
+
+            if line.contains("received turn-complete") {
+                let rawConvId = extractKV(from: line, key: "conversationId")
+                let turnId = extractKV(from: line, key: "turnId")
+                guard !rawConvId.isEmpty else { continue }
+                emitDesktopCompletion(rawConvId: rawConvId, turnId: turnId)
+            } else if line.contains("show notification") || line.contains("forward show") {
+                let kind = extractKV(from: line, key: "kind").lowercased()
+                guard !kind.isEmpty else { continue }
+
+                var rawConvId = extractKV(from: line, key: "conversationId")
+                var tokenId = extractKV(from: line, key: "requestId")
+                if tokenId == "undefined" || tokenId == "null" { tokenId = "" }
+
+                let notifParts = extractNotificationIdParts(from: line)
+                if rawConvId.isEmpty, notifParts.count >= 4 {
+                    rawConvId = notifParts[3]
+                }
+                if tokenId.isEmpty, notifParts.count >= 5 {
+                    tokenId = notifParts[4]
+                }
+                guard !rawConvId.isEmpty else { continue }
+
+                if kind == "turn-complete" || kind == "turn_complete" || kind == "task-complete" {
+                    emitDesktopCompletion(rawConvId: rawConvId, turnId: tokenId)
+                } else if kind.contains("approv") || kind.contains("permission") {
+                    emitDesktopPrompt(rawConvId: rawConvId, phase: .needsApproval, tokenId: tokenId, detail: "GPT / Codex 请求你的执行授权")
+                } else if kind == "question" || kind.contains("input") || kind.contains("elicitation") {
+                    emitDesktopPrompt(rawConvId: rawConvId, phase: .needsInput, tokenId: tokenId, detail: "GPT / Codex 正在等待你的输入或回答")
+                } else if kind.contains("error") || kind.contains("fail") {
+                    let resolved = resolveThreadInfo(rawId: rawConvId, allowActiveWorkFallback: true)
+                    var aliases = ["gpt-work-active", rawConvId]
+                    if !activeWorkSessionId.isEmpty && (activeWorkSessionId == resolved.sessionId || activeWorkSessionId == "gpt-work-active") {
+                        aliases.append(activeWorkSessionId)
+                        activeWorkSessionId = ""
+                    }
+                    let eid = "codex-dlog-err-\(rawConvId)-\(tokenId.isEmpty ? String(Int(Date().timeIntervalSince1970)) : tokenId)"
+                    emit(
+                        phase: .error,
+                        sessionId: resolved.sessionId,
+                        title: resolved.title,
+                        detail: "GPT / Codex 任务执行出错，请切回查看",
+                        eventId: eid,
+                        replacesSessionIds: aliases
+                    )
+                }
+            }
+        }
+    }
+
+    private func emitDesktopCompletion(rawConvId: String, turnId: String) {
+        handleAsyncTransitions(refreshThreadCatalog(emitAsyncTransitions: true))
+        let resolved = resolveThreadInfo(rawId: rawConvId, allowActiveWorkFallback: true)
+        var aliases = ["gpt-work-active", rawConvId]
+        if !activeWorkSessionId.isEmpty && (activeWorkSessionId == resolved.sessionId || activeWorkSessionId == "gpt-work-active") {
+            aliases.append(activeWorkSessionId)
+            activeWorkSessionId = ""
+        }
+
+        if wasRecentlyCompleted(rawId: rawConvId, canonicalId: resolved.sessionId, within: 12.0) {
+            // Even within the 12s dedup window (e.g. `show notification` arriving 4s after `received turn-complete`,
+            // right after `codex.db` synced the canonical ChatGPT conversation ID & title!), silently collapse any
+            // split `rawConvId` / `canonicalId` session keys so `canonicalId` is NEVER left stuck in `.working`!
+            markCompleted(rawId: rawConvId, canonicalId: resolved.sessionId)
+            if resolved.sessionId != rawConvId || !PetStore.isGenericSessionTitle(resolved.title) {
+                emit(
+                    phase: .completed,
+                    sessionId: resolved.sessionId,
+                    title: resolved.title,
+                    detail: "本轮任务已完成，点击切回 GPT / Codex",
+                    replacesSessionIds: aliases,
+                    silent: true
+                )
+            }
+            return
+        }
+        markCompleted(rawId: rawConvId, canonicalId: resolved.sessionId)
+        let suffix = turnId.isEmpty ? String(Int(Date().timeIntervalSince1970)) : turnId
+        let eventId = "codex-done-\(rawConvId)-\(suffix)"
+        emit(
+            phase: .completed,
+            sessionId: resolved.sessionId,
+            title: resolved.title,
+            detail: "本轮任务已完成，点击切回 GPT / Codex",
+            eventId: eventId,
+            replacesSessionIds: aliases
+        )
+    }
+
+    private func emitDesktopPrompt(rawConvId: String, phase: TaskPhase, tokenId: String, detail: String) {
+        handleAsyncTransitions(refreshThreadCatalog(emitAsyncTransitions: true))
+        let resolved = resolveThreadInfo(rawId: rawConvId, allowActiveWorkFallback: true)
+        var aliases = ["gpt-work-active", rawConvId]
+        if !activeWorkSessionId.isEmpty {
+            if activeWorkSessionId == "gpt-work-active" {
+                activeWorkSessionId = resolved.sessionId
+            } else if activeWorkSessionId == resolved.sessionId {
+                aliases.append(activeWorkSessionId)
+            }
+        }
+        if wasRecentlyPrompted(rawId: rawConvId, canonicalId: resolved.sessionId, within: 6.0) {
+            if resolved.sessionId != rawConvId {
+                emit(
+                    phase: phase,
+                    sessionId: resolved.sessionId,
+                    title: resolved.title,
+                    detail: detail,
+                    replacesSessionIds: aliases,
+                    silent: true
+                )
+            }
+            return
+        }
+        markPrompted(rawId: rawConvId, canonicalId: resolved.sessionId)
+        let suffix = tokenId.isEmpty ? String(Int(Date().timeIntervalSince1970)) : tokenId
+        let prefix = (phase == .needsApproval) ? "codex-dlog-appr" : "codex-dlog-ask"
+        emit(
+            phase: phase,
+            sessionId: resolved.sessionId,
+            title: resolved.title,
+            detail: detail,
+            eventId: "\(prefix)-\(rawConvId)-\(suffix)",
+            replacesSessionIds: aliases
+        )
+    }
+
+    // MARK: - Live ChatGPT Streaming Turns (codex.db active_chat_turns)
+
+    private func pollActiveChatTurns() {
+        // Return early on transient SQLite lock/failure (`nil`) so a 250ms WAL lock NEVER looks like "all turns finished"!
+        guard let currentMap = queryActiveChatTurns() else { return }
+
+        var nextTurns: [String: ActiveChatTurnTrack] = [:]
+        for (tid, ms) in currentMap {
+            if var existing = activeChatTurns[tid] {
+                let resolved = resolveThreadInfo(rawId: tid)
+                if resolved.sessionId != existing.emittedSessionId {
+                    let oldEmitted = existing.emittedSessionId
+                    existing.emittedSessionId = resolved.sessionId
+                    emit(
+                        phase: .working,
+                        sessionId: resolved.sessionId,
+                        title: resolved.title,
+                        detail: "GPT 正在思考与回复中…",
+                        replacesSessionIds: [tid, oldEmitted],
+                        silent: true
+                    )
+                }
+                nextTurns[tid] = existing
+            } else {
+                let resolved = resolveThreadInfo(rawId: tid)
+                clearRecentCompleted(rawId: tid, canonicalId: resolved.sessionId)
+                nextTurns[tid] = ActiveChatTurnTrack(observedMs: ms, emittedSessionId: resolved.sessionId)
+                emit(
+                    phase: .working,
+                    sessionId: resolved.sessionId,
+                    title: resolved.title,
+                    detail: "GPT 正在思考与回复中…",
+                    replacesSessionIds: ["gpt-work-active", tid]
+                )
+            }
+        }
+
+        let appRunning = (HarnessKind.gpt.findRunningMainApp() != nil)
+        for (tid, prevTrack) in activeChatTurns where currentMap[tid] == nil {
+            let resolved = resolveThreadInfo(rawId: tid)
+            let aliases = ["gpt-work-active", tid, prevTrack.emittedSessionId]
+            if appRunning {
+                if !wasRecentlyCompleted(rawId: tid, canonicalId: resolved.sessionId, within: 12.0) {
+                    markCompleted(rawId: tid, canonicalId: resolved.sessionId)
+                    emit(
+                        phase: .completed,
+                        sessionId: resolved.sessionId,
+                        title: resolved.title,
+                        detail: "本轮回复已完成，点击切回 GPT",
+                        eventId: "codex-chat-done-\(tid)-\(prevTrack.observedMs)",
+                        replacesSessionIds: aliases
+                    )
+                } else if prevTrack.emittedSessionId != resolved.sessionId {
+                    emit(
+                        phase: .completed,
+                        sessionId: resolved.sessionId,
+                        title: resolved.title,
+                        detail: "本轮回复已完成，点击切回 GPT",
+                        replacesSessionIds: aliases,
+                        silent: true
+                    )
+                }
+            } else {
+                emit(
+                    phase: .idle,
+                    sessionId: resolved.sessionId,
+                    replacesSessionIds: aliases,
+                    silent: true
+                )
+            }
+        }
+
+        activeChatTurns = nextTurns
+    }
+
+    private func queryActiveChatTurns() -> [String: Int64]? {
+        guard let db = SQLiteReadOnly.open(path: codexDBPath, busyTimeoutMs: 250) else {
+            return nil
+        }
+        defer { sqlite3_close(db) }
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT thread_id, COALESCE(observed_at_ms, 0) FROM active_chat_turns", -1, &stmt, nil) == SQLITE_OK,
+              let stmt = stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+
+        var res: [String: Int64] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let tid = colText(stmt, 0)
+            let ts = sqlite3_column_int64(stmt, 1)
+            if !tid.isEmpty {
+                res[tid] = ts
+            }
+        }
+        return res
+    }
+
+    // MARK: - Local App-Server SQLite Logs (logs_2.sqlite)
+
+    private func pollLogsDatabase() {
+        guard lastLogRowId >= 0,
+              let db = SQLiteReadOnly.open(path: logsDBPath, busyTimeoutMs: 250) else {
+            return
+        }
+        defer { sqlite3_close(db) }
+
+        let sql = """
+        SELECT id, target, feedback_log_body, thread_id
+        FROM logs
+        WHERE id > ?
+        ORDER BY id ASC
+        LIMIT 120
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else { return }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, lastLogRowId)
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let rowId = sqlite3_column_int64(stmt, 0)
+            lastLogRowId = max(lastLogRowId, rowId)
+            let target = colText(stmt, 1)
+            let body = colText(stmt, 2)
+            let threadId = colText(stmt, 3)
+
+            guard target.contains("codex_app_server") || target.contains("codex_core") else { continue }
+            let lower = body.lowercased()
+            let resolved = resolveThreadInfo(rawId: threadId)
+
+            if lower.contains("approval") && (lower.contains("request") || lower.contains("asked") || lower.contains("execapproval") || lower.contains("patchapproval")) {
+                markPrompted(rawId: threadId, canonicalId: resolved.sessionId)
+                emit(
+                    phase: .needsApproval,
+                    sessionId: resolved.sessionId,
+                    title: resolved.title,
+                    detail: "GPT / Codex 请求你的执行授权",
+                    eventId: "codex-log-appr-\(rowId)"
+                )
+            } else if lower.contains("request_user_input") || lower.contains("requestuserinput") || lower.contains("elicitation") {
+                markPrompted(rawId: threadId, canonicalId: resolved.sessionId)
+                emit(
+                    phase: .needsInput,
+                    sessionId: resolved.sessionId,
+                    title: resolved.title,
+                    detail: "GPT / Codex 正在等待你的输入确认",
+                    eventId: "codex-log-ask-\(rowId)"
+                )
+            }
+        }
+    }
+
+    private func queryMaxLogRowId() -> Int64 {
+        guard let db = SQLiteReadOnly.open(path: logsDBPath, busyTimeoutMs: 250) else {
+            return -1
+        }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(id), 0) FROM logs", -1, &stmt, nil) == SQLITE_OK,
+              let stmt = stmt else { return -1 }
+        defer { sqlite3_finalize(stmt) }
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            return sqlite3_column_int64(stmt, 0)
+        }
+        return 0
+    }
+
+    // MARK: - Thread Title, Async Status & Durable-to-ChatGPT ID Resolution
+
+    private func handleAsyncTransitions(_ items: [(threadId: String, title: String, status: Int)]) {
+        for item in items {
+            if item.status == 3 {
+                clearRecentCompleted(rawId: item.threadId, canonicalId: item.threadId)
+                emit(
+                    phase: .working,
+                    sessionId: item.threadId,
+                    title: item.title,
+                    detail: "GPT 后台任务正在执行中…"
+                )
+            } else if item.status == 4 {
+                if !wasRecentlyCompleted(rawId: item.threadId, canonicalId: item.threadId, within: 12.0) {
+                    markCompleted(rawId: item.threadId, canonicalId: item.threadId)
+                    emit(
+                        phase: .completed,
+                        sessionId: item.threadId,
+                        title: item.title,
+                        detail: "后台对话已完成，点击切回 GPT 查看",
+                        eventId: "codex-async4-\(item.threadId)-\(Int(Date().timeIntervalSince1970))"
+                    )
+                }
+            }
+        }
+    }
+
+    private func refreshThreadCatalog(emitAsyncTransitions: Bool) -> [(threadId: String, title: String, status: Int)] {
+        var newChatGPTMeta: [ChatGPTThreadMeta] = []
+        var asyncTransitions: [(threadId: String, title: String, status: Int)] = []
+        var seenCatalogIds: Set<String> = []
+        var openedCatalogDB = false
+        let nowEpoch = Date().timeIntervalSince1970
+
+        // 1) Primary modern catalog: ~/.codex/sqlite/codex.db (contains ALL ChatGPT Work/cloud + local Codex threads)
+        if let db = SQLiteReadOnly.open(path: codexDBPath, busyTimeoutMs: 250) {
+            openedCatalogDB = true
+            defer { sqlite3_close(db) }
+            let sql = """
+            SELECT thread_id, display_title, source_kind, COALESCE(chatgpt_async_status, 0), COALESCE(source_updated_at, source_recency_at, 0)
+            FROM local_thread_catalog
+            ORDER BY COALESCE(source_updated_at, source_recency_at, 0) DESC
+            LIMIT 100
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt {
+                defer { sqlite3_finalize(stmt) }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let id = colText(stmt, 0)
+                    let ti = colText(stmt, 1).truncated(40)
+                    let kind = colText(stmt, 2)
+                    let asyncSt = Int(sqlite3_column_int(stmt, 3))
+                    let updatedAt = sqlite3_column_double(stmt, 4)
+                    guard !id.isEmpty else { continue }
+                    seenCatalogIds.insert(id)
+
+                    if !ti.isEmpty {
+                        let prevTitle = threadTitles[id]
+                        threadTitles[id] = ti
+                        if initialized && prevTitle != ti {
+                            DispatchQueue.main.async {
+                                PetStore.shared.updateSessionTitle(harness: .gpt, sessionId: id, title: ti)
+                            }
+                            for (durId, mappedChatId) in durableToChatGPT where mappedChatId == id {
+                                DispatchQueue.main.async {
+                                    PetStore.shared.updateSessionTitle(harness: .gpt, sessionId: durId, title: ti)
+                                }
+                            }
+                        }
+                    }
+
+                    // Register EVERY `chatgpt` thread for prefix-epoch matching even if `display_title` is still empty
+                    // (`pending_observed_title = 1` before async title generation finishes)!
+                    if kind == "chatgpt", let epoch = hexPrefixEpoch(id) {
+                        newChatGPTMeta.append(ChatGPTThreadMeta(prefixEpoch: epoch, threadId: id, title: ti.isEmpty ? (threadTitles[id] ?? "") : ti))
+                    }
+
+                    let prevSt = threadAsyncStatuses[id]
+                    threadAsyncStatuses[id] = asyncSt
+                    if emitAsyncTransitions && (asyncSt == 3 || asyncSt == 4) {
+                        let transitioned = (prevSt != nil && prevSt != asyncSt)
+                        let brandNewRecent = (prevSt == nil && updatedAt > nowEpoch - 90)
+                        if transitioned || brandNewRecent {
+                            let display = ti.isEmpty ? (threadTitles[id] ?? "GPT / ChatGPT 会话") : ti
+                            asyncTransitions.append((id, display, asyncSt))
+                        }
+                    }
+                }
+            }
+        }
+        if openedCatalogDB {
+            codexCatalogIds = seenCatalogIds
+            chatgptThreads = newChatGPTMeta
+        }
+
+        // 2) Legacy local Codex fallback: ~/.codex/state_5.sqlite
+        if let db = SQLiteReadOnly.open(path: stateDBPath, busyTimeoutMs: 250) {
+            defer { sqlite3_close(db) }
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT id, title FROM threads ORDER BY updated_at DESC LIMIT 40", -1, &stmt, nil) == SQLITE_OK,
+               let stmt = stmt {
+                defer { sqlite3_finalize(stmt) }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let id = colText(stmt, 0)
+                    let ti = colText(stmt, 1).truncated(40)
+                    guard !id.isEmpty && !ti.isEmpty && !codexCatalogIds.contains(id) else { continue }
+                    let prevTitle = threadTitles[id]
+                    if prevTitle != ti {
+                        threadTitles[id] = ti
+                        if initialized {
+                            DispatchQueue.main.async {
+                                PetStore.shared.updateSessionTitle(harness: .gpt, sessionId: id, title: ti)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return asyncTransitions
+    }
+
+    /// Maps a raw Codex/durable threadId (e.g. `6b23a47c-0624-...`) to its user-visible ChatGPT
+    /// conversation ID & title (`6b23a47b-1100-...`, "猫粮喂食量公式") across:
+    /// 1) Cached `durableToChatGPT` bindings,
+    /// 2) `codex.db` `local_thread_catalog` + live `IAB_LIFECYCLE` route IDs (`currentLoadedConvId` / `activeWorkSessionId`)
+    ///    even BEFORE `codex.db` flushes (~350ms after `turn-complete`),
+    /// 3) Active local Work session fallback when a durable turn executes inside an older existing ChatGPT conversation (`delta > 5s`).
+    private func resolveThreadInfo(rawId: String, allowActiveWorkFallback: Bool = false) -> (sessionId: String, title: String) {
+        let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", "GPT / Codex 会话") }
+
+        if let mapped = durableToChatGPT[trimmed] {
+            let t = threadTitles[mapped]
+            return (mapped, (t?.isEmpty == false) ? t! : "GPT / ChatGPT 会话")
+        }
+
+        if let exactTitle = threadTitles[trimmed], !exactTitle.isEmpty {
+            return (trimmed, exactTitle)
+        }
+        if codexCatalogIds.contains(trimmed) || trimmed.hasPrefix("01") {
+            return (trimmed, "GPT / Codex 会话")
+        }
+
+        if let epoch = hexPrefixEpoch(trimmed) {
+            var candidates = chatgptThreads
+            for liveId in [currentLoadedConvId, activeWorkSessionId] {
+                guard !liveId.isEmpty,
+                      liveId != "gpt-work-active",
+                      !liveId.hasPrefix("01"),
+                      !candidates.contains(where: { $0.threadId == liveId }),
+                      let liveEpoch = hexPrefixEpoch(liveId) else {
+                    continue
+                }
+                candidates.append(ChatGPTThreadMeta(prefixEpoch: liveEpoch, threadId: liveId, title: threadTitles[liveId] ?? ""))
+            }
+
+            var best: (delta: UInt32, meta: ChatGPTThreadMeta)?
+            for meta in candidates {
+                let delta = epoch >= meta.prefixEpoch ? (epoch - meta.prefixEpoch) : (meta.prefixEpoch - epoch)
+                if delta <= 5 {
+                    if best == nil || delta < best!.delta {
+                        best = (delta, meta)
+                    }
+                }
+            }
+            if let match = best?.meta {
+                rememberDurableMapping(durableId: trimmed, chatgptId: match.threadId)
+                let resolvedTitle = !match.title.isEmpty
+                    ? match.title
+                    : (threadTitles[match.threadId] ?? "GPT / ChatGPT 会话")
+                return (match.threadId, resolvedTitle.isEmpty ? "GPT / ChatGPT 会话" : resolvedTitle)
+            }
+        }
+
+        // If a durable notification arrives for an older existing ChatGPT conversation (created >5s before this Work turn),
+        // bind it to the currently active local Work conversation route when unambiguous.
+        if allowActiveWorkFallback && !trimmed.hasPrefix("01") && !codexCatalogIds.contains(trimmed) {
+            let workTarget: String
+            if !activeWorkSessionId.isEmpty && activeWorkSessionId != "gpt-work-active" {
+                workTarget = activeWorkSessionId
+            } else if localWorkRouteActive && !currentLoadedConvId.isEmpty {
+                workTarget = currentLoadedConvId
+            } else {
+                workTarget = ""
+            }
+            if !workTarget.isEmpty && workTarget != trimmed {
+                rememberDurableMapping(durableId: trimmed, chatgptId: workTarget)
+                let t = threadTitles[workTarget]
+                return (workTarget, (t?.isEmpty == false) ? t! : "GPT / ChatGPT 会话")
+            }
+        }
+
+        return (trimmed, "GPT / Codex 会话")
+    }
+
+    private func rememberDurableMapping(durableId: String, chatgptId: String) {
+        guard !durableId.isEmpty, !chatgptId.isEmpty, durableId != chatgptId else { return }
+        durableToChatGPT[durableId] = chatgptId
+        if durableToChatGPT.count > 400 {
+            durableToChatGPT.removeAll(keepingCapacity: true)
+            durableToChatGPT[durableId] = chatgptId
+        }
+    }
+
+    private func hexPrefixEpoch(_ uuid: String) -> UInt32? {
+        guard uuid.count >= 8 else { return nil }
+        let prefix = String(uuid.prefix(8))
+        return UInt32(prefix, radix: 16)
+    }
+
+    // MARK: - Deduplication Helpers
+
+    private func markCompleted(rawId: String, canonicalId: String) {
+        let now = Date()
+        if !rawId.isEmpty { recentCompletedAt[rawId] = now }
+        if !canonicalId.isEmpty { recentCompletedAt[canonicalId] = now }
+        pruneOldTimestamps(&recentCompletedAt, maxAge: 60)
+    }
+
+    private func clearRecentCompleted(rawId: String, canonicalId: String) {
+        if !rawId.isEmpty { recentCompletedAt.removeValue(forKey: rawId) }
+        if !canonicalId.isEmpty { recentCompletedAt.removeValue(forKey: canonicalId) }
+    }
+
+    private func wasRecentlyCompleted(rawId: String, canonicalId: String, within seconds: TimeInterval) -> Bool {
+        let now = Date()
+        if !rawId.isEmpty, let t = recentCompletedAt[rawId], now.timeIntervalSince(t) < seconds { return true }
+        if !canonicalId.isEmpty, let t = recentCompletedAt[canonicalId], now.timeIntervalSince(t) < seconds { return true }
+        return false
+    }
+
+    private func markPrompted(rawId: String, canonicalId: String) {
+        let now = Date()
+        if !rawId.isEmpty { recentPromptAt[rawId] = now }
+        if !canonicalId.isEmpty { recentPromptAt[canonicalId] = now }
+        pruneOldTimestamps(&recentPromptAt, maxAge: 60)
+    }
+
+    private func wasRecentlyPrompted(rawId: String, canonicalId: String, within seconds: TimeInterval) -> Bool {
+        let now = Date()
+        if !rawId.isEmpty, let t = recentPromptAt[rawId], now.timeIntervalSince(t) < seconds { return true }
+        if !canonicalId.isEmpty, let t = recentPromptAt[canonicalId], now.timeIntervalSince(t) < seconds { return true }
+        return false
+    }
+
+    private func pruneOldTimestamps(_ map: inout [String: Date], maxAge: TimeInterval) {
+        guard map.count > 40 else { return }
+        let now = Date()
+        map = map.filter { now.timeIntervalSince($0.value) <= maxAge }
+    }
+
+    // MARK: - File Discovery & Log Parsing
+
+    private func findRecentDesktopLogs(limit: Int) -> [URL] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: desktopLogsDir.path) else { return [] }
+
+        // Only inspect the newest 2 year / month / day folders (fast, handles UTC midnight rollover)
+        let years = sortedSubdirsDesc(of: desktopLogsDir).prefix(2)
+        var dayDirs: [URL] = []
+        for y in years {
+            for m in sortedSubdirsDesc(of: y).prefix(2) {
+                for d in sortedSubdirsDesc(of: m).prefix(3) {
+                    dayDirs.append(d)
+                }
+            }
+        }
+
+        var found: [(URL, Date)] = []
+        for dayDir in dayDirs.prefix(3) {
+            guard let items = try? fm.contentsOfDirectory(
+                at: dayDir,
+                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for url in items {
+                guard url.pathExtension == "log",
+                      url.lastPathComponent.hasPrefix("codex-desktop-") else { continue }
+                let rv = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                let sz = rv?.fileSize ?? 0
+                if sz <= 0 { continue }
+                let mtime = rv?.contentModificationDate ?? .distantPast
+                found.append((url, mtime))
+            }
+        }
+        // Process selected recent logs in chronological (oldest -> newest) order so log rotations never reorder events
+        return found.sorted { $0.1 > $1.1 }.prefix(limit).reversed().map { $0.0 }
+    }
+
+    private func sortedSubdirsDesc(of dir: URL) -> [URL] {
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return items
+            .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+
+    private func findRecentRollouts(limit: Int) -> [URL] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sessionsDir.path) else { return [] }
+
+        // Only inspect the newest YYYY/MM/DD date folders (prunes >95% historical rollout scans)
+        let years = sortedSubdirsDesc(of: sessionsDir).prefix(2)
+        var dayDirs: [URL] = []
+        for y in years {
+            for m in sortedSubdirsDesc(of: y).prefix(2) {
+                for d in sortedSubdirsDesc(of: m).prefix(4) {
+                    dayDirs.append(d)
+                }
+            }
+        }
+        let searchDirs = dayDirs.isEmpty ? [sessionsDir] : Array(dayDirs.prefix(4))
+
+        var found: [(URL, Date)] = []
+        for dir in searchDirs {
+            guard let items = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for url in items {
+                guard url.pathExtension == "jsonl",
+                      url.lastPathComponent.hasPrefix("rollout-") else { continue }
+                let rv = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                if (rv?.fileSize ?? 0) <= 0 { continue }
+                let mtime = rv?.contentModificationDate ?? .distantPast
+                found.append((url, mtime))
+            }
+        }
+        // Process selected recent logs in chronological (oldest -> newest) order so log rotations never reorder events
+        return found.sorted { $0.1 > $1.1 }.prefix(limit).reversed().map { $0.0 }
+    }
+
+    private func extractKV(from line: String, key: String) -> String {
+        let needle = "\(key)="
+        guard let range = line.range(of: needle) else { return "" }
+        let after = line[range.upperBound...]
+        if let end = after.firstIndex(where: { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == "\n" }) {
+            return String(after[..<end])
+        }
+        return String(after)
+    }
+
+    /// Parses `notificationId=turn-["acct","user","durable","<convId>","<turnId>"]`
+    private func extractNotificationIdParts(from line: String) -> [String] {
+        guard let range = line.range(of: "notificationId=") else { return [] }
+        let after = line[range.upperBound...]
+        guard let open = after.firstIndex(of: "["),
+              let close = after[open...].firstIndex(of: "]") else { return [] }
+        let jsonSlice = String(after[open...close])
+        guard let data = jsonSlice.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else { return [] }
+        return arr
+    }
+
+    private func inferThreadId(from fileName: String) -> String {
+        // rollout-2026-12-03T23-25-54-<uuid>.jsonl
+        let stem = fileName.replacingOccurrences(of: ".jsonl", with: "")
+        let parts = stem.split(separator: "-")
+        if parts.count >= 5 {
+            return parts.suffix(5).joined(separator: "-")
+        }
+        return stem
+    }
+
+    private func extractCodexQuestion(_ raw: Any?) -> String {
+        if let str = raw as? String,
+           let d = str.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            if let qs = obj["questions"] as? [[String: Any]], let q = qs.first?["question"] as? String {
+                return q.truncated(64)
+            }
+            if let q = obj["question"] as? String ?? obj["prompt"] as? String {
+                return q.truncated(64)
+            }
+        }
+        return ""
+    }
+
+    private func colText(_ stmt: OpaquePointer, _ idx: Int32) -> String {
+        guard let cstr = sqlite3_column_text(stmt, idx) else { return "" }
+        return String(cString: cstr)
+    }
+}
