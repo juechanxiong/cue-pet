@@ -280,7 +280,7 @@ final class PetWindowController: NSObject {
         } else if st.phase == .error {
             btn.title = "🔴 \(st.harness.shortName)"
         } else {
-            btn.title = "🐾 Pet"
+            btn.title = "🐾"
         }
         btn.toolTip = "CuePet · AI 任务进度通知桌宠（Antigravity / DSH / GLM / GPT / Claude）"
     }
