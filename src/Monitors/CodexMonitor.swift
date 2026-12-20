@@ -48,6 +48,7 @@ final class CodexMonitor {
     private var activeChatTurns: [String: ActiveChatTurnTrack] = [:]
     private var currentLoadedConvId: String = ""
     private var localWorkRouteActive: Bool = false
+    private var localWorkRoutePreparedAt: Date = .distantPast
     private var activeWorkSessionId: String = ""
     private var workRouteGeneration: UInt64 = 0
     private var recentCompletedAt: [String: Date] = [:]
@@ -312,7 +313,10 @@ final class CodexMonitor {
                         }
                         if !convPart.isEmpty && !convPart.hasPrefix("local-chatgpt:") && !convPart.hasPrefix("client-new-thread:") {
                             currentLoadedConvId = convPart
-                            if localWorkRouteActive {
+                            let isFreshUnboundWorkRoute = localWorkRouteActive
+                                && (activeWorkSessionId.isEmpty || activeWorkSessionId == "gpt-work-active")
+                                && Date().timeIntervalSince(localWorkRoutePreparedAt) <= 30.0
+                            if isFreshUnboundWorkRoute {
                                 handleAsyncTransitions(refreshThreadCatalog(emitAsyncTransitions: true))
                                 let prevWorkSid = activeWorkSessionId
                                 let resolved = resolveThreadInfo(rawId: convPart)
@@ -327,6 +331,12 @@ final class CodexMonitor {
                                     detail: "GPT 正在思考与回复中…",
                                     replacesSessionIds: aliases
                                 )
+                            } else if localWorkRouteActive
+                                && (activeWorkSessionId.isEmpty || activeWorkSessionId == "gpt-work-active")
+                                && Date().timeIntervalSince(localWorkRoutePreparedAt) > 30.0 {
+                                localWorkRouteActive = false
+                                localWorkRoutePreparedAt = .distantPast
+                                activeWorkSessionId = ""
                             }
                         } else {
                             // `local-chatgpt:*` or `client-new-thread:*` transient pre-assignment route
@@ -339,6 +349,7 @@ final class CodexMonitor {
                     }
                 } else if line.contains("prepared local Work session route") {
                     localWorkRouteActive = true
+                    localWorkRoutePreparedAt = Date()
                     workRouteGeneration &+= 1
                     if !currentLoadedConvId.isEmpty {
                         let prevWorkSid = activeWorkSessionId
@@ -367,6 +378,7 @@ final class CodexMonitor {
                     }
                 } else if line.contains("canceled local Work session route") {
                     localWorkRouteActive = false
+                    localWorkRoutePreparedAt = .distantPast
                     let endedWorkSid = activeWorkSessionId
                     let endedGen = workRouteGeneration
                     activeWorkSessionId = ""
@@ -428,8 +440,13 @@ final class CodexMonitor {
                     handleAsyncTransitions(refreshThreadCatalog(emitAsyncTransitions: true))
                     let resolved = resolveThreadInfo(rawId: convId)
                     var aliases = ["gpt-work-active", convId]
-                    if activeWorkSessionId == resolved.sessionId || activeWorkSessionId == convId {
-                        activeWorkSessionId = ""
+                    if !activeWorkSessionId.isEmpty && (activeWorkSessionId == resolved.sessionId || activeWorkSessionId == convId || activeWorkSessionId == "gpt-work-active") {
+                        aliases.append(activeWorkSessionId)
+                    }
+                    // ChatGPT.app omits `canceled local Work session route` on fast single-turn replies,
+                    // so always release the local Work route state when explicit_update reports idle/error.
+                    if statusAfter == "error" || statusAfter == "idle" || statusAfter.isEmpty {
+                        resetLocalWorkRouteIfMatching(rawId: convId, canonicalId: resolved.sessionId)
                     }
 
                     if statusAfter == "error" {
@@ -561,8 +578,8 @@ final class CodexMonitor {
                     var aliases = ["gpt-work-active", rawConvId]
                     if !activeWorkSessionId.isEmpty && (activeWorkSessionId == resolved.sessionId || activeWorkSessionId == "gpt-work-active") {
                         aliases.append(activeWorkSessionId)
-                        activeWorkSessionId = ""
                     }
+                    resetLocalWorkRouteIfMatching(rawId: rawConvId, canonicalId: resolved.sessionId)
                     let eid = "codex-dlog-err-\(rawConvId)-\(tokenId.isEmpty ? String(Int(Date().timeIntervalSince1970)) : tokenId)"
                     emit(
                         phase: .error,
@@ -583,8 +600,8 @@ final class CodexMonitor {
         var aliases = ["gpt-work-active", rawConvId]
         if !activeWorkSessionId.isEmpty && (activeWorkSessionId == resolved.sessionId || activeWorkSessionId == "gpt-work-active") {
             aliases.append(activeWorkSessionId)
-            activeWorkSessionId = ""
         }
+        resetLocalWorkRouteIfMatching(rawId: rawConvId, canonicalId: resolved.sessionId)
 
         if wasRecentlyCompleted(rawId: rawConvId, canonicalId: resolved.sessionId, within: 12.0) {
             // Even within the 12s dedup window (e.g. `show notification` arriving 4s after `received turn-complete`,
@@ -694,6 +711,7 @@ final class CodexMonitor {
         for (tid, prevTrack) in activeChatTurns where currentMap[tid] == nil {
             let resolved = resolveThreadInfo(rawId: tid)
             let aliases = ["gpt-work-active", tid, prevTrack.emittedSessionId]
+            resetLocalWorkRouteIfMatching(rawId: tid, canonicalId: resolved.sessionId)
             if appRunning {
                 if !wasRecentlyCompleted(rawId: tid, canonicalId: resolved.sessionId, within: 12.0) {
                     markCompleted(rawId: tid, canonicalId: resolved.sessionId)
@@ -1031,6 +1049,18 @@ final class CodexMonitor {
     }
 
     // MARK: - Deduplication Helpers
+
+    private func resetLocalWorkRouteIfMatching(rawId: String, canonicalId: String) {
+        let matchesActive = activeWorkSessionId.isEmpty
+            || activeWorkSessionId == "gpt-work-active"
+            || (!canonicalId.isEmpty && activeWorkSessionId == canonicalId)
+            || (!rawId.isEmpty && activeWorkSessionId == rawId)
+        if matchesActive {
+            localWorkRouteActive = false
+            localWorkRoutePreparedAt = .distantPast
+            activeWorkSessionId = ""
+        }
+    }
 
     private func markCompleted(rawId: String, canonicalId: String) {
         let now = Date()
