@@ -226,6 +226,23 @@ final class PetStore {
         }
     }
 
+    /// Releases focused-harness pinning when the user switches to a non-Harness app
+    /// (e.g. Chrome/Slack/Finder), so any active background task immediately surfaces.
+    func userDeactivatedHarnessApps() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard self.focusedHarness != nil else { return }
+            self.focusedHarness = nil
+            let prevHarness = self.activeHarness
+            let prevKey = self.activeSessionKey
+            let prevBubble = self.bubbleVisible
+            self.recomputeActiveTarget()
+            if prevHarness != self.activeHarness || prevKey != self.activeSessionKey || prevBubble != self.bubbleVisible {
+                self.onChange?()
+            }
+        }
+    }
+
     func acknowledgeVisibleSessionsForHost(
         _ kind: HarnessKind,
         pid: pid_t? = nil,

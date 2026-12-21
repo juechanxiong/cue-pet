@@ -47,9 +47,12 @@ final class AppFocusMonitor {
         ) { [weak self] notif in
             guard let self = self else { return }
             if self.isPetMenuOpen || Date() < self.suppressUntil { return }
-            if let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-               let kind = self.matchRunningApp(app) {
-                self.scheduleDirectSwitch(to: kind, delay: 0.005)
+            if let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                if let kind = self.matchRunningApp(app) {
+                    self.scheduleDirectSwitch(to: kind, delay: 0.005)
+                } else if self.isExternalRegularApp(app) {
+                    self.scheduleLeaveHarnessApp(targetPid: app.processIdentifier, delay: 0.03)
+                }
             }
         }
 
@@ -286,6 +289,37 @@ final class AppFocusMonitor {
             return true
         }
         return false
+    }
+
+    private func scheduleLeaveHarnessApp(targetPid: pid_t, delay: TimeInterval) {
+        pendingSwitchWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if self.isPetMenuOpen || Date() < self.suppressUntil { return }
+            guard let front = NSWorkspace.shared.frontmostApplication,
+                  front.processIdentifier == targetPid,
+                  self.matchRunningApp(front) == nil,
+                  self.isExternalRegularApp(front) else {
+                return
+            }
+            if PetStore.shared.settings.followMouseFocus {
+                PetStore.shared.userDeactivatedHarnessApps()
+            }
+        }
+        pendingSwitchWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func isExternalRegularApp(_ app: NSRunningApplication) -> Bool {
+        guard !app.isTerminated,
+              app.activationPolicy == .regular,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            return false
+        }
+        if let bid = app.bundleIdentifier, Self.systemOverlayBundleIds.contains(bid) {
+            return false
+        }
+        return true
     }
 
     private func matchRunningApp(_ app: NSRunningApplication) -> HarnessKind? {
