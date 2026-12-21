@@ -366,7 +366,7 @@ final class SessionNavigator {
             }
 
         case .gpt:
-            handleGPTSession(cleanId: cleanId, cleanTitle: cleanTitle, hasSpecificTitle: hasSpecificTitle)
+            handleGPTSession(cleanId: cleanId, cleanTitle: cleanTitle, hasSpecificTitle: hasSpecificTitle, projectId: cleanProjectId)
 
         case .claude:
             handleClaudeSession(cleanId: cleanId, cleanTitle: cleanTitle, phase: phase, hasSpecificTitle: hasSpecificTitle)
@@ -425,7 +425,22 @@ final class SessionNavigator {
         }
     }
 
-    private func handleGPTSession(cleanId: String, cleanTitle: String, hasSpecificTitle: Bool) {
+    private func handleGPTSession(cleanId: String, cleanTitle: String, hasSpecificTitle: Bool, projectId: String? = nil) {
+        // 0) Codex cloud (`hostId=durable`) threads use `codex://threads/<id>?hostId=durable` (NOT `chatgpt.com/c/<id>`!).
+        if !cleanId.isEmpty && projectId == "durable",
+           let url = URL(string: "codex://threads/\(cleanId)?hostId=durable") {
+            openDeepLink(url) { [weak self] ok in
+                self?.log("gpt cloud deepLink \(url.absoluteString) ok=\(ok)")
+                if !ok {
+                    self?.activateAppOnly(.gpt)
+                    if hasSpecificTitle {
+                        self?.navigateGPTSession(harness: .gpt, sessionId: cleanId, title: cleanTitle)
+                    }
+                }
+            }
+            return
+        }
+
         // 1) Local Codex UUIDv7 threads (`01...`) support `codex://threads/<id>` directly.
         if !cleanId.isEmpty && cleanId.hasPrefix("01"),
            let url = URL(string: "codex://threads/\(cleanId)") {
