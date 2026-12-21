@@ -112,6 +112,7 @@ final class CodexMonitor {
             for logURL in recentDesktopLogs {
                 desktopLogReaders[logURL.path] = LineBufferedTailReader(url: logURL, startAtEnd: true)
             }
+            seedActiveCloudTurns(from: recentDesktopLogs)
             if let initialTurns = queryActiveChatTurns() {
                 var seeded: [String: ActiveChatTurnTrack] = [:]
                 for (tid, ms) in initialTurns {
@@ -562,7 +563,7 @@ final class CodexMonitor {
 
             // Refresh heartbeat timestamp for already-active Codex cloud turns when AppServerConnection polls them
             if line.contains("[AppServerConnection]"),
-               (line.contains("method=thread/items/list") || line.contains("method=thread/read")) {
+               (line.contains("method=thread/items/list") || line.contains("method=thread/read") || line.contains("method=mcpServerStatus/list")) {
                 let convId = extractKV(from: line, key: "conversationId")
                 if !convId.isEmpty, var track = activeCloudTurns[convId] {
                     track.lastProgressAt = Date()
@@ -703,6 +704,140 @@ final class CodexMonitor {
     }
 
     // MARK: - Codex Cloud (`hostId=durable`) Host App-Server Log Tracking
+
+    /// Reconstructs already-in-flight Codex cloud turns from the trailing window of today's
+    /// desktop logs on startup, so restarting CuePet mid-task still displays active cloud status.
+    private func seedActiveCloudTurns(from logURLs: [URL]) {
+        guard HarnessKind.gpt.findRunningMainApp() != nil else { return }
+        let now = Date()
+        let lookbackCutoff = now.addingTimeInterval(-900.0)   // scan last 15 min
+        let activeCutoff = now.addingTimeInterval(-600.0)     // keep if active in last 10 min
+
+        let fracFormatter = ISO8601DateFormatter()
+        fracFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plainFormatter = ISO8601DateFormatter()
+        plainFormatter.formatOptions = [.withInternetDateTime]
+
+        var datedLines: [(ts: Date, line: String)] = []
+        let maxTailBytes: UInt64 = 512 * 1024
+
+        for url in logURLs {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let fileSize = attrs[.size] as? UInt64, fileSize > 0,
+                  let fh = try? FileHandle(forReadingFrom: url) else { continue }
+            defer { try? fh.close() }
+            let startOffset = fileSize > maxTailBytes ? (fileSize - maxTailBytes) : 0
+            try? fh.seek(toOffset: startOffset)
+            guard let data = try? fh.readToEnd(),
+                  let text = String(data: data, encoding: .utf8) else { continue }
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+            let slice = startOffset > 0 ? lines.dropFirst() : lines[...]
+            for sub in slice {
+                let line = String(sub)
+                guard line.contains("[host-app-server-manager]")
+                        || line.contains("[desktop-notifications]")
+                        || (line.contains("[AppServerConnection]") && (line.contains("method=thread/items/list") || line.contains("method=thread/read") || line.contains("method=mcpServerStatus/list"))) else {
+                    continue
+                }
+                guard let ts = parseLogTimestamp(line, frac: fracFormatter, plain: plainFormatter),
+                      ts >= lookbackCutoff else {
+                    continue
+                }
+                datedLines.append((ts, line))
+            }
+        }
+
+        datedLines.sort { $0.ts < $1.ts }
+        var seeded: [String: CloudTurnTrack] = [:]
+
+        for entry in datedLines {
+            let line = entry.line
+            let ts = entry.ts
+
+            if line.contains("[host-app-server-manager]") {
+                if line.contains("Conversation created") && line.contains("vmEvent=thread_created") {
+                    let tid = extractKV(from: line, key: "threadId")
+                    let cid = tid.isEmpty ? extractKV(from: line, key: "conversationId") : tid
+                    guard isTrackableCloudThreadId(cid) else { continue }
+                    rememberDurableCloudThread(cid)
+                    seeded[cid] = CloudTurnTrack(startedAt: ts, lastProgressAt: ts, turnId: "", stepCount: 0)
+                } else if line.contains("Reasoning summary turn-start config resolved") {
+                    let cid = extractKV(from: line, key: "conversationId")
+                    guard isTrackableCloudThreadId(cid), !cid.hasPrefix("01") else { continue }
+                    rememberDurableCloudThread(cid)
+                    let prev = seeded[cid]
+                    seeded[cid] = CloudTurnTrack(
+                        startedAt: prev?.startedAt ?? ts,
+                        lastProgressAt: ts,
+                        turnId: prev?.turnId ?? "",
+                        stepCount: prev?.stepCount ?? 0
+                    )
+                } else if line.contains("Reasoning summary item completed") || line.contains("Reasoning summary part added") {
+                    let tid = extractKV(from: line, key: "threadId")
+                    guard isTrackableCloudThreadId(tid), !tid.hasPrefix("01") else { continue }
+                    rememberDurableCloudThread(tid)
+                    let turnId = extractKV(from: line, key: "turnId")
+                    if var track = seeded[tid] {
+                        if !turnId.isEmpty && !track.turnId.isEmpty && track.turnId != turnId {
+                            track.turnId = turnId
+                            track.stepCount = 1
+                        } else {
+                            if !turnId.isEmpty { track.turnId = turnId }
+                            track.stepCount += 1
+                        }
+                        track.lastProgressAt = ts
+                        seeded[tid] = track
+                    } else {
+                        seeded[tid] = CloudTurnTrack(startedAt: ts, lastProgressAt: ts, turnId: turnId, stepCount: 1)
+                    }
+                }
+            } else if line.contains("[AppServerConnection]") {
+                let convId = extractKV(from: line, key: "conversationId")
+                if !convId.isEmpty, var track = seeded[convId], ts > track.lastProgressAt {
+                    track.lastProgressAt = ts
+                    seeded[convId] = track
+                }
+            } else if line.contains("[desktop-notifications]") {
+                var rawConvId = extractKV(from: line, key: "conversationId")
+                if rawConvId.isEmpty {
+                    let parts = extractNotificationIdParts(from: line)
+                    if parts.count >= 4 { rawConvId = parts[3] }
+                }
+                guard !rawConvId.isEmpty else { continue }
+                let kind = extractKV(from: line, key: "kind").lowercased()
+                let isEnd = line.contains("received turn-complete")
+                    || kind == "turn-complete" || kind == "turn_complete" || kind == "task-complete"
+                    || kind.contains("error") || kind.contains("fail")
+                if isEnd {
+                    seeded.removeValue(forKey: rawConvId)
+                    let resolved = resolveThreadInfo(rawId: rawConvId)
+                    seeded.removeValue(forKey: resolved.sessionId)
+                }
+            }
+        }
+
+        for (tid, track) in seeded where track.lastProgressAt >= activeCutoff {
+            activeCloudTurns[tid] = track
+            let resolved = resolveThreadInfo(rawId: tid)
+            let detail = track.stepCount > 0
+                ? "Codex 云端任务运行中（第 \(track.stepCount) 步）…"
+                : "Codex 云端任务正在执行中…"
+            emit(
+                phase: .working,
+                sessionId: resolved.sessionId,
+                title: resolved.title,
+                detail: detail,
+                replacesSessionIds: tid == resolved.sessionId ? [] : [tid],
+                silent: true
+            )
+        }
+    }
+
+    private func parseLogTimestamp(_ line: String, frac: ISO8601DateFormatter, plain: ISO8601DateFormatter) -> Date? {
+        guard let sp = line.firstIndex(of: " ") else { return nil }
+        let token = String(line[..<sp])
+        return frac.date(from: token) ?? plain.date(from: token)
+    }
 
     private func processHostAppServerLine(_ line: String) {
         let now = Date()
