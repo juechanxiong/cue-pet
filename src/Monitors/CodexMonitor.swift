@@ -27,6 +27,13 @@ final class CodexMonitor {
         var emittedSessionId: String
     }
 
+    private struct CloudTurnTrack {
+        var startedAt: Date
+        var lastProgressAt: Date
+        var turnId: String
+        var stepCount: Int
+    }
+
     private let queue = DispatchQueue(label: "com.agy.harnesspet.codex")
     private let codexHome: URL
     private let sessionsDir: URL
@@ -45,6 +52,8 @@ final class CodexMonitor {
     private var codexCatalogIds: Set<String> = []
     private var chatgptThreads: [ChatGPTThreadMeta] = []
     private var durableToChatGPT: [String: String] = [:]
+    private var durableCloudThreads: Set<String> = []
+    private var activeCloudTurns: [String: CloudTurnTrack] = [:]
     private var activeChatTurns: [String: ActiveChatTurnTrack] = [:]
     private var currentLoadedConvId: String = ""
     private var localWorkRouteActive: Bool = false
@@ -145,7 +154,10 @@ final class CodexMonitor {
         // 3) ChatGPT.app live active_chat_turns table (covers standard cloud chats that don't emit durable turn-complete logs)
         pollActiveChatTurns()
 
-        // 4) Local app-server SQLite logs (approval / request_user_input)
+        // 4) Reconcile active Codex cloud (`hostId=durable`) turns tracked from host-app-server-manager logs
+        reconcileActiveCloudTurns()
+
+        // 5) Local app-server SQLite logs (approval / request_user_input)
         pollLogsDatabase()
     }
 
@@ -541,6 +553,24 @@ final class CodexMonitor {
                 continue
             }
 
+            // B2) Codex Cloud (`hostId=durable`) & host-app-server-manager live turn signals
+            //     (remote VM tasks have no local `rollout-*.jsonl` and are not written to `codex.db`)
+            if line.contains("[host-app-server-manager]") {
+                processHostAppServerLine(line)
+                continue
+            }
+
+            // Refresh heartbeat timestamp for already-active Codex cloud turns when AppServerConnection polls them
+            if line.contains("[AppServerConnection]"),
+               (line.contains("method=thread/items/list") || line.contains("method=thread/read")) {
+                let convId = extractKV(from: line, key: "conversationId")
+                if !convId.isEmpty, var track = activeCloudTurns[convId] {
+                    track.lastProgressAt = Date()
+                    activeCloudTurns[convId] = track
+                }
+                continue
+            }
+
             // C) Codex durable / local agent `[desktop-notifications]` (`turn-complete`, `question`, `approval`)
             guard line.contains("[desktop-notifications]") else { continue }
             if line.contains("service starting") || line.contains("ResizeObserver") { continue }
@@ -575,6 +605,7 @@ final class CodexMonitor {
                     emitDesktopPrompt(rawConvId: rawConvId, phase: .needsInput, tokenId: tokenId, detail: "GPT / Codex 正在等待你的输入或回答")
                 } else if kind.contains("error") || kind.contains("fail") {
                     let resolved = resolveThreadInfo(rawId: rawConvId, allowActiveWorkFallback: true)
+                    clearActiveCloudTurn(rawId: rawConvId, canonicalId: resolved.sessionId)
                     var aliases = ["gpt-work-active", rawConvId]
                     if !activeWorkSessionId.isEmpty && (activeWorkSessionId == resolved.sessionId || activeWorkSessionId == "gpt-work-active") {
                         aliases.append(activeWorkSessionId)
@@ -597,6 +628,7 @@ final class CodexMonitor {
     private func emitDesktopCompletion(rawConvId: String, turnId: String) {
         handleAsyncTransitions(refreshThreadCatalog(emitAsyncTransitions: true))
         let resolved = resolveThreadInfo(rawId: rawConvId, allowActiveWorkFallback: true)
+        clearActiveCloudTurn(rawId: rawConvId, canonicalId: resolved.sessionId)
         var aliases = ["gpt-work-active", rawConvId]
         if !activeWorkSessionId.isEmpty && (activeWorkSessionId == resolved.sessionId || activeWorkSessionId == "gpt-work-active") {
             aliases.append(activeWorkSessionId)
@@ -668,6 +700,146 @@ final class CodexMonitor {
             eventId: "\(prefix)-\(rawConvId)-\(suffix)",
             replacesSessionIds: aliases
         )
+    }
+
+    // MARK: - Codex Cloud (`hostId=durable`) Host App-Server Log Tracking
+
+    private func processHostAppServerLine(_ line: String) {
+        let now = Date()
+
+        // 1) New Codex cloud VM thread created
+        if line.contains("Conversation created") && line.contains("vmEvent=thread_created") {
+            let tid = extractKV(from: line, key: "threadId")
+            let cid = tid.isEmpty ? extractKV(from: line, key: "conversationId") : tid
+            guard isTrackableCloudThreadId(cid) else { return }
+            rememberDurableCloudThread(cid)
+            let resolved = resolveThreadInfo(rawId: cid)
+            clearRecentCompleted(rawId: cid, canonicalId: resolved.sessionId)
+            activeCloudTurns[cid] = CloudTurnTrack(startedAt: now, lastProgressAt: now, turnId: "", stepCount: 0)
+            if resolved.sessionId != cid {
+                activeCloudTurns[resolved.sessionId] = activeCloudTurns[cid]
+            }
+            emit(
+                phase: .working,
+                sessionId: resolved.sessionId,
+                title: resolved.title,
+                detail: "Codex 云端任务已启动，正在执行中…",
+                replacesSessionIds: cid == resolved.sessionId ? [] : [cid]
+            )
+            return
+        }
+
+        // 2) Turn started (initial or follow-up turn inside cloud/local thread)
+        if line.contains("Reasoning summary turn-start config resolved") {
+            let cid = extractKV(from: line, key: "conversationId")
+            guard isTrackableCloudThreadId(cid) else { return }
+            let isCloud = !cid.hasPrefix("01")
+            if isCloud { rememberDurableCloudThread(cid) }
+            let resolved = resolveThreadInfo(rawId: cid)
+            clearRecentCompleted(rawId: cid, canonicalId: resolved.sessionId)
+            let existing = activeCloudTurns[cid]
+            activeCloudTurns[cid] = CloudTurnTrack(
+                startedAt: existing?.startedAt ?? now,
+                lastProgressAt: now,
+                turnId: existing?.turnId ?? "",
+                stepCount: existing?.stepCount ?? 0
+            )
+            emit(
+                phase: .working,
+                sessionId: resolved.sessionId,
+                title: resolved.title,
+                detail: isCloud ? "Codex 云端任务正在思考与执行中…" : "GPT / Codex 开始执行任务…",
+                replacesSessionIds: cid == resolved.sessionId ? [] : [cid]
+            )
+            return
+        }
+
+        // 3) Live streaming reasoning progress (also picks up already-running cloud tasks mid-turn!)
+        if line.contains("Reasoning summary item completed") || line.contains("Reasoning summary part added") {
+            let tid = extractKV(from: line, key: "threadId")
+            guard isTrackableCloudThreadId(tid) else { return }
+            let turnId = extractKV(from: line, key: "turnId")
+            let isCloud = !tid.hasPrefix("01")
+            if isCloud { rememberDurableCloudThread(tid) }
+            let resolved = resolveThreadInfo(rawId: tid)
+            guard !wasRecentlyCompleted(rawId: tid, canonicalId: resolved.sessionId, within: 12.0) else { return }
+
+            if var track = activeCloudTurns[tid] {
+                if !turnId.isEmpty && !track.turnId.isEmpty && track.turnId != turnId {
+                    track.turnId = turnId
+                    track.stepCount = 1
+                } else {
+                    if !turnId.isEmpty { track.turnId = turnId }
+                    track.stepCount += 1
+                }
+                track.lastProgressAt = now
+                activeCloudTurns[tid] = track
+                emit(
+                    phase: .working,
+                    sessionId: resolved.sessionId,
+                    title: resolved.title,
+                    detail: isCloud ? "云端任务思考中（第 \(track.stepCount) 步）…" : "GPT / Codex 思考中（第 \(track.stepCount) 步）…",
+                    isProgressUpdate: true,
+                    replacesSessionIds: tid == resolved.sessionId ? [] : [tid]
+                )
+            } else {
+                activeCloudTurns[tid] = CloudTurnTrack(startedAt: now, lastProgressAt: now, turnId: turnId, stepCount: 1)
+                emit(
+                    phase: .working,
+                    sessionId: resolved.sessionId,
+                    title: resolved.title,
+                    detail: isCloud ? "Codex 云端任务正在思考与执行中…" : "GPT / Codex 正在思考与执行中…",
+                    replacesSessionIds: tid == resolved.sessionId ? [] : [tid]
+                )
+            }
+        }
+    }
+
+    private func reconcileActiveCloudTurns() {
+        guard !activeCloudTurns.isEmpty else { return }
+        let appRunning = (HarnessKind.gpt.findRunningMainApp() != nil)
+        let now = Date()
+        let staleTimeoutSec: TimeInterval = 900.0 // 15 min silence safety-net
+        var expiredIds: [String] = []
+        for (tid, track) in activeCloudTurns {
+            if !appRunning || now.timeIntervalSince(track.lastProgressAt) > staleTimeoutSec {
+                expiredIds.append(tid)
+            }
+        }
+        for tid in expiredIds {
+            activeCloudTurns.removeValue(forKey: tid)
+            let resolved = resolveThreadInfo(rawId: tid)
+            emit(
+                phase: .idle,
+                sessionId: resolved.sessionId,
+                replacesSessionIds: tid == resolved.sessionId ? [] : [tid],
+                silent: true
+            )
+        }
+    }
+
+    private func clearActiveCloudTurn(rawId: String, canonicalId: String) {
+        if !rawId.isEmpty { activeCloudTurns.removeValue(forKey: rawId) }
+        if !canonicalId.isEmpty { activeCloudTurns.removeValue(forKey: canonicalId) }
+    }
+
+    private func rememberDurableCloudThread(_ tid: String) {
+        if durableCloudThreads.count > 200 {
+            durableCloudThreads.removeAll(keepingCapacity: true)
+        }
+        durableCloudThreads.insert(tid)
+    }
+
+    private func isTrackableCloudThreadId(_ id: String) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != "null",
+              trimmed != "undefined",
+              !trimmed.hasPrefix("local-chatgpt:"),
+              !trimmed.hasPrefix("client-new-thread:") else {
+            return false
+        }
+        return true
     }
 
     // MARK: - Live ChatGPT Streaming Turns (codex.db active_chat_turns)
@@ -1030,7 +1202,7 @@ final class CodexMonitor {
             }
         }
 
-        return (trimmed, "GPT / Codex 会话")
+        return (trimmed, durableCloudThreads.contains(trimmed) ? "Codex 云端任务" : "GPT / Codex 会话")
     }
 
     private func rememberDurableMapping(durableId: String, chatgptId: String) {

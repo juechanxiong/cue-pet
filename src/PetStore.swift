@@ -17,6 +17,7 @@ final class PetStore {
         "gpt / chatgpt 会话",
         "chatgpt 会话",
         "codex 会话",
+        "codex 云端任务",
         "claude 会话",
         "claude 对话",
         "claude 桌面会话",
