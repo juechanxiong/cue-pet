@@ -13,7 +13,8 @@ final class CodexMonitor {
         var reader: LineBufferedTailReader
         var threadId: String
         var mutedHeartbeatTurnId: String?
-        var pendingInputCallId: String?
+        var pendingInputTargets: [String: String] = [:]
+        var pendingInputFallbackTarget: String?
     }
 
     private struct ChatGPTThreadMeta {
@@ -50,9 +51,11 @@ final class CodexMonitor {
     private var threadTitles: [String: String] = [:]
     private var threadAsyncStatuses: [String: Int] = [:]
     private var codexCatalogIds: Set<String> = []
+    private var chatgptCatalogIds: Set<String> = []
     private var chatgptThreads: [ChatGPTThreadMeta] = []
     private var durableToChatGPT: [String: String] = [:]
     private var durableCloudThreads: Set<String> = []
+    private var explicitDurableCloudThreads: Set<String> = []
     private var subagentParentMap: [String: String] = [:]
     private var activeCloudTurns: [String: CloudTurnTrack] = [:]
     private var activeChatTurns: [String: ActiveChatTurnTrack] = [:]
@@ -105,9 +108,11 @@ final class CodexMonitor {
 
         if !initialized {
             for f in recentRollouts {
+                let tid = inferThreadId(from: f.lastPathComponent)
+                seedSessionMetaParent(from: f, fallbackThreadId: tid)
                 fileOffsets[f.path] = FileOffset(
                     reader: LineBufferedTailReader(url: f, startAtEnd: true),
-                    threadId: inferThreadId(from: f.lastPathComponent)
+                    threadId: tid
                 )
             }
             for logURL in recentDesktopLogs {
@@ -194,8 +199,58 @@ final class CodexMonitor {
 
     private func isStandaloneDurableCloudThread(_ sessionId: String) -> Bool {
         let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("01") else { return false }
+        guard !trimmed.isEmpty else { return false }
+        // Explicit `hostId=durable` metadata takes precedence even if the ID starts with `01`
+        // or exists in `codexCatalogIds`; only defer to `/c/` when resolved to a ChatGPT web chat row.
+        if explicitDurableCloudThreads.contains(trimmed) {
+            return !chatgptCatalogIds.contains(trimmed)
+        }
+        guard !trimmed.hasPrefix("01") else { return false }
         return durableCloudThreads.contains(trimmed) && !codexCatalogIds.contains(trimmed)
+    }
+
+    static func rootAncestorThreadId(for threadId: String, parentMap: [String: String]) -> String {
+        var current = threadId
+        var visited: Set<String> = [current]
+        while let parent = parentMap[current], !parent.isEmpty {
+            if visited.contains(parent) {
+                break // Cycle protection (e.g. A -> B -> A or self-edge)
+            }
+            visited.insert(parent)
+            current = parent
+        }
+        return current
+    }
+
+    private func rootAncestorThreadId(for threadId: String) -> String {
+        Self.rootAncestorThreadId(for: threadId, parentMap: subagentParentMap)
+    }
+
+    private func seedSessionMetaParent(from url: URL, fallbackThreadId: String) {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: 8192), !data.isEmpty,
+              let text = String(data: data, encoding: .utf8),
+              let firstLine = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true).first,
+              let lineData = String(firstLine).data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+              (obj["type"] as? String) == "session_meta",
+              let payload = obj["payload"] as? [String: Any] else { return }
+        let tid = (payload["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackThreadId
+        if let parentId = extractSubagentParentId(from: payload["source"]), !parentId.isEmpty, parentId != tid {
+            subagentParentMap[tid] = parentId
+        }
+    }
+
+    private func extractSubagentParentId(from sourceObj: Any?) -> String? {
+        guard let src = sourceObj as? [String: Any],
+              let sub = src["subagent"] as? [String: Any],
+              let spawn = sub["thread_spawn"] as? [String: Any],
+              let parentId = spawn["parent_thread_id"] as? String,
+              !parentId.isEmpty else {
+            return nil
+        }
+        return parentId
     }
 
     private func processRolloutLines(_ lines: [String], track: inout FileOffset) {
@@ -212,11 +267,7 @@ final class CodexMonitor {
             let ordinal = obj["ordinal"] as? Int ?? 0
 
             if type == "session_meta" {
-                if let src = payload["source"] as? [String: Any],
-                   let sub = src["subagent"] as? [String: Any],
-                   let spawn = sub["thread_spawn"] as? [String: Any],
-                   let parentId = spawn["parent_thread_id"] as? String,
-                   !parentId.isEmpty {
+                if let parentId = extractSubagentParentId(from: payload["source"]), parentId != track.threadId {
                     subagentParentMap[track.threadId] = parentId
                     isSubagentThread = true
                     resolved = resolveThreadInfo(rawId: track.threadId)
@@ -235,7 +286,8 @@ final class CodexMonitor {
                         continue
                     }
                     track.mutedHeartbeatTurnId = nil
-                    track.pendingInputCallId = nil
+                    track.pendingInputTargets.removeAll()
+                    track.pendingInputFallbackTarget = nil
                     clearRecentCompleted(rawId: track.threadId, canonicalId: resolved.sessionId)
                     emit(
                         phase: .working,
@@ -251,7 +303,8 @@ final class CodexMonitor {
                         track.mutedHeartbeatTurnId = nil
                         continue
                     }
-                    track.pendingInputCallId = nil
+                    track.pendingInputTargets.removeAll()
+                    track.pendingInputFallbackTarget = nil
                     let err = payload["error"]
                     if err != nil && !(err is NSNull) {
                         emit(
@@ -278,7 +331,8 @@ final class CodexMonitor {
                     }
 
                 case "turn_aborted":
-                    track.pendingInputCallId = nil
+                    track.pendingInputTargets.removeAll()
+                    track.pendingInputFallbackTarget = nil
                     emit(
                         phase: .idle,
                         sessionId: resolved.sessionId,
@@ -305,16 +359,19 @@ final class CodexMonitor {
                     let name = (payload["name"] as? String) ?? ""
                     let callId = (payload["call_id"] as? String) ?? (payload["id"] as? String) ?? "\(ordinal)"
                     if name == "request_user_input" || name == "request_user_input_async" || name == "ask_user_question" {
-                        track.pendingInputCallId = callId
                         let qDetail = extractCodexQuestion(payload["arguments"] ?? payload["input"])
-                        let promptTarget = subagentParentMap[track.threadId].map { resolveThreadInfo(rawId: $0) } ?? resolved
+                        let rootId = rootAncestorThreadId(for: track.threadId)
+                        let promptTarget = resolveThreadInfo(rawId: rootId)
+                        track.pendingInputTargets[callId] = promptTarget.sessionId
+                        track.pendingInputFallbackTarget = promptTarget.sessionId
                         markPrompted(rawId: track.threadId, canonicalId: promptTarget.sessionId)
                         emit(
                             phase: .needsInput,
                             sessionId: promptTarget.sessionId,
                             title: promptTarget.title,
                             detail: qDetail.isEmpty ? "GPT / Codex 正在等待你的输入" : "提问：\(qDetail)",
-                            eventId: "codex-ask-\(callId)"
+                            eventId: "codex-ask-\(callId)",
+                            isSubagent: false
                         )
                     } else if !name.isEmpty && track.mutedHeartbeatTurnId == nil {
                         emit(
@@ -329,14 +386,28 @@ final class CodexMonitor {
                     }
                 } else if pType == "function_call_output" || pType == "custom_tool_call_output" {
                     let callId = (payload["call_id"] as? String) ?? ""
-                    if let pending = track.pendingInputCallId, (callId.isEmpty || callId == pending) {
-                        track.pendingInputCallId = nil
+                    let targetSessionId: String?
+                    if !callId.isEmpty, let mapped = track.pendingInputTargets.removeValue(forKey: callId) {
+                        targetSessionId = mapped
+                        if track.pendingInputTargets.isEmpty {
+                            track.pendingInputFallbackTarget = nil
+                        }
+                    } else if callId.isEmpty, let fallback = track.pendingInputFallbackTarget {
+                        targetSessionId = fallback
+                        track.pendingInputTargets.removeAll()
+                        track.pendingInputFallbackTarget = nil
+                    } else {
+                        targetSessionId = nil
+                    }
+                    if let targetId = targetSessionId {
+                        let targetResolved = resolveThreadInfo(rawId: targetId)
+                        let targetIsSubagent = (targetId == resolved.sessionId) ? isSubagentThread : false
                         emit(
                             phase: .working,
-                            sessionId: resolved.sessionId,
-                            title: resolved.title,
+                            sessionId: targetResolved.sessionId,
+                            title: targetResolved.title,
                             detail: "已收到输入，继续执行中…",
-                            isSubagent: isSubagentThread
+                            isSubagent: targetIsSubagent
                         )
                     }
                 }
@@ -360,7 +431,7 @@ final class CodexMonitor {
                             cloudPart = String(cloudPart[..<cut])
                         }
                         if isDurableRoute && isTrackableCloudThreadId(cloudPart) {
-                            rememberDurableCloudThread(cloudPart)
+                            rememberDurableCloudThread(cloudPart, explicit: true)
                         }
                         currentLoadedConvId = ""
                     } else if decodedRoute.hasPrefix("/c/") {
@@ -634,9 +705,11 @@ final class CodexMonitor {
                 if tokenId == "undefined" || tokenId == "null" { tokenId = "" }
 
                 let notifParts = extractNotificationIdParts(from: line)
-                if notifParts.count >= 3 && notifParts[2] == "durable" && isTrackableCloudThreadId(rawConvId.isEmpty && notifParts.count >= 4 ? notifParts[3] : rawConvId) {
+                if notifParts.count >= 3 && notifParts[2] == "durable" {
                     let durId = rawConvId.isEmpty && notifParts.count >= 4 ? notifParts[3] : rawConvId
-                    rememberDurableCloudThread(durId)
+                    if isTrackableCloudThreadId(durId) {
+                        rememberDurableCloudThread(durId, explicit: true)
+                    }
                 }
                 if rawConvId.isEmpty, notifParts.count >= 4 {
                     rawConvId = notifParts[3]
@@ -895,7 +968,7 @@ final class CodexMonitor {
             let tid = extractKV(from: line, key: "threadId")
             let cid = tid.isEmpty ? extractKV(from: line, key: "conversationId") : tid
             guard isTrackableCloudThreadId(cid) else { return }
-            rememberDurableCloudThread(cid)
+            rememberDurableCloudThread(cid, explicit: line.contains("hostId=durable"))
             let resolved = resolveThreadInfo(rawId: cid)
             clearRecentCompleted(rawId: cid, canonicalId: resolved.sessionId)
             activeCloudTurns[cid] = CloudTurnTrack(startedAt: now, lastProgressAt: now, turnId: "", stepCount: 0)
@@ -910,6 +983,14 @@ final class CodexMonitor {
                 replacesSessionIds: cid == resolved.sessionId ? [] : [cid]
             )
             return
+        }
+
+        // 0) Explicit durable VM lifecycle connected event
+        if line.contains("VM lifecycle") && line.contains("hostId=durable") {
+            let tid = extractKV(from: line, key: "threadId")
+            if isTrackableCloudThreadId(tid) {
+                rememberDurableCloudThread(tid, explicit: true)
+            }
         }
 
         // 2) Turn started (initial or follow-up turn inside cloud/local thread)
@@ -1006,11 +1087,17 @@ final class CodexMonitor {
         if !canonicalId.isEmpty { activeCloudTurns.removeValue(forKey: canonicalId) }
     }
 
-    private func rememberDurableCloudThread(_ tid: String) {
+    private func rememberDurableCloudThread(_ tid: String, explicit: Bool = false) {
         if durableCloudThreads.count > 200 {
             durableCloudThreads.removeAll(keepingCapacity: true)
         }
         durableCloudThreads.insert(tid)
+        if explicit {
+            if explicitDurableCloudThreads.count > 200 {
+                explicitDurableCloudThreads.removeAll(keepingCapacity: true)
+            }
+            explicitDurableCloudThreads.insert(tid)
+        }
     }
 
     private func isTrackableCloudThreadId(_ id: String) -> Bool {
@@ -1125,6 +1212,130 @@ final class CodexMonitor {
 
     // MARK: - Local App-Server SQLite Logs (logs_2.sqlite)
 
+    static func classifyLogsDBEvent(target: String, body: String) -> (phase: TaskPhase, extractedThreadId: String?)? {
+        guard target.contains("codex_app_server") || target.contains("codex_core") else { return nil }
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // 1) Protocol-first JSON parsing: inspect `method` directly so user/command text containing
+        //    `approval_policy`, `requested_settings`, or `approvals_reviewer` NEVER suppresses a real prompt.
+        if let jsonObj = extractJSONObject(from: trimmed) {
+            if jsonObj["result"] != nil && jsonObj["method"] == nil {
+                return nil // JSON-RPC response, never a request
+            }
+            if let method = (jsonObj["method"] as? String)?.lowercased() {
+                let params = jsonObj["params"] as? [String: Any]
+                let jsonTid = (params?["threadId"] as? String) ?? (params?["thread_id"] as? String)
+                switch method {
+                case "item/commandexecution/requestapproval",
+                     "item/filechange/requestapproval",
+                     "commandexecution/requestapproval",
+                     "filechange/requestapproval",
+                     "execcommandapproval",
+                     "applypatchapproval":
+                    return (.needsApproval, jsonTid)
+                case "item/tool/requestuserinput",
+                     "requestuserinput",
+                     "mcpserver/elicitation/request",
+                     "elicitation/create":
+                    return (.needsInput, jsonTid)
+                default:
+                    return nil
+                }
+            }
+            if let eventType = ((jsonObj["type"] as? String) ?? (jsonObj["event"] as? String))?.lowercased() {
+                let jsonTid = (jsonObj["threadId"] as? String) ?? (jsonObj["thread_id"] as? String)
+                switch eventType {
+                case "exec_approval_request",
+                     "apply_patch_approval_request",
+                     "approval_request",
+                     "approval_requested":
+                    return (.needsApproval, jsonTid)
+                case "request_user_input",
+                     "request_user_input_async",
+                     "elicitation_request",
+                     "ask_user_question":
+                    return (.needsInput, jsonTid)
+                default:
+                    return nil
+                }
+            }
+        }
+
+        let lower = trimmed.lowercased()
+
+        // 2) Reject routine `TurnInput` submissions and approval *responses/replies* explicitly.
+        if target.contains("codex_core::session::handlers")
+            && (lower.contains("operation=\"turn_input\"") || lower.contains("op=turninput")) {
+            return nil
+        }
+        if lower.contains("execapprovalresponse")
+            || lower.contains("patchapprovalresponse")
+            || lower.contains("approval_response")
+            || lower.contains("approval_decision")
+            || lower.contains("approval_resolved")
+            || lower.contains("op=execapproval")
+            || lower.contains("op=patchapproval")
+            || lower.contains("operation=\"exec_approval\"")
+            || lower.contains("operation=\"patch_approval\"") {
+            return nil
+        }
+
+        // 3) Structured non-JSON protocol token match (covers snake_case, camelCase, and legacy RPCs;
+        //    intentionally avoids bare `execapproval` / `request`+`approval` substring collisions).
+        let isRealApproval = lower.contains("item/commandexecution/requestapproval")
+            || lower.contains("item/filechange/requestapproval")
+            || lower.contains("commandexecution/requestapproval")
+            || lower.contains("filechange/requestapproval")
+            || lower.contains("exec_approval_request")
+            || lower.contains("apply_patch_approval_request")
+            || lower.contains("execapprovalrequest")
+            || lower.contains("applypatchapprovalrequest")
+            || lower.contains("patchapprovalrequest")
+            || lower.contains("execcommandapproval")
+            || lower.contains("applypatchapproval")
+            || lower.contains("approval_asked")
+            || lower.contains("approval_request")
+            || lower.contains("approval_requested")
+            || lower.contains("approval requested")
+            || lower.contains("request_approval")
+            || lower.contains("ask_for_approval")
+        if isRealApproval {
+            return (.needsApproval, nil)
+        }
+
+        let isRealUserInput = lower.contains("item/tool/requestuserinput")
+            || lower.contains("mcpserver/elicitation/request")
+            || lower.contains("elicitation/create")
+            || lower.contains("elicitation_request")
+            || lower.contains("elicitation request")
+            || lower.contains("request_user_input")
+            || lower.contains("request_user_input_async")
+            || lower.contains("requestuserinput")
+            || lower.contains("ask_user_question")
+        if isRealUserInput {
+            return (.needsInput, nil)
+        }
+
+        return nil
+    }
+
+    private static func extractJSONObject(from text: String) -> [String: Any]? {
+        if text.hasPrefix("{"), let data = text.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        guard let start = text.firstIndex(of: "{"),
+              let end = text.lastIndex(of: "}"),
+              start < end else { return nil }
+        let slice = String(text[start...end])
+        guard let data = slice.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
+    }
+
     private func pollLogsDatabase() {
         guard lastLogRowId >= 0,
               let db = SQLiteReadOnly.open(path: logsDBPath, busyTimeoutMs: 250) else {
@@ -1149,45 +1360,16 @@ final class CodexMonitor {
             lastLogRowId = max(lastLogRowId, rowId)
             let target = colText(stmt, 1)
             let body = colText(stmt, 2)
-            let threadId = colText(stmt, 3)
+            let dbThreadId = colText(stmt, 3)
 
-            guard target.contains("codex_app_server") || target.contains("codex_core") else { continue }
-            guard !threadId.isEmpty else { continue }
-            let lower = body.lowercased()
+            guard let match = Self.classifyLogsDBEvent(target: target, body: body) else { continue }
+            let rawThreadId = !dbThreadId.isEmpty ? dbThreadId : (match.extractedThreadId ?? "")
+            guard !rawThreadId.isEmpty else { continue }
 
-            // Ignore routine turn submissions (`TurnInput { requested_settings: ThreadSettingsOverrides { approval_policy: None, ... } }`)
-            // which previously matched both "request" and "approval" and triggered fake approval bubbles for internal/ephemeral threads!
-            if lower.contains("requested_settings")
-                || lower.contains("threadsettingsoverrides")
-                || lower.contains("operation=\"turn_input\"")
-                || lower.contains("approval_policy")
-                || lower.contains("approvals_reviewer") {
-                continue
-            }
-
-            let isRealApproval = lower.contains("execapprovalrequest")
-                || lower.contains("applypatchapproval")
-                || lower.contains("execapproval")
-                || lower.contains("patchapproval")
-                || lower.contains("commandexecution/requestapproval")
-                || lower.contains("filechange/requestapproval")
-                || lower.contains("approval_asked")
-                || lower.contains("approval requested")
-                || lower.contains("request_approval")
-                || lower.contains("requestapproval")
-                || lower.contains("ask_for_approval")
-            let isRealUserInput = lower.contains("request_user_input")
-                || lower.contains("requestuserinput")
-                || lower.contains("elicitation/create")
-                || lower.contains("elicitation request")
-                || lower.contains("ask_user_question")
-
-            guard isRealApproval || isRealUserInput else { continue }
-
-            let effectiveThreadId = subagentParentMap[threadId] ?? threadId
+            let effectiveThreadId = rootAncestorThreadId(for: rawThreadId)
             let resolved = resolveThreadInfo(rawId: effectiveThreadId)
 
-            if isRealApproval {
+            if match.phase == .needsApproval {
                 markPrompted(rawId: effectiveThreadId, canonicalId: resolved.sessionId)
                 emit(
                     phase: .needsApproval,
@@ -1196,7 +1378,7 @@ final class CodexMonitor {
                     detail: "GPT / Codex 请求你的执行授权",
                     eventId: "codex-log-appr-\(rowId)"
                 )
-            } else if isRealUserInput {
+            } else if match.phase == .needsInput {
                 markPrompted(rawId: effectiveThreadId, canonicalId: resolved.sessionId)
                 emit(
                     phase: .needsInput,
@@ -1255,6 +1437,7 @@ final class CodexMonitor {
         var newChatGPTMeta: [ChatGPTThreadMeta] = []
         var asyncTransitions: [(threadId: String, title: String, status: Int)] = []
         var seenCatalogIds: Set<String> = []
+        var seenChatGPTIds: Set<String> = []
         var openedCatalogDB = false
         let nowEpoch = Date().timeIntervalSince1970
 
@@ -1279,6 +1462,9 @@ final class CodexMonitor {
                     let updatedAt = sqlite3_column_double(stmt, 4)
                     guard !id.isEmpty else { continue }
                     seenCatalogIds.insert(id)
+                    if kind == "chatgpt" {
+                        seenChatGPTIds.insert(id)
+                    }
 
                     if !ti.isEmpty {
                         let prevTitle = threadTitles[id]
@@ -1316,31 +1502,38 @@ final class CodexMonitor {
         }
         if openedCatalogDB {
             codexCatalogIds = seenCatalogIds
+            chatgptCatalogIds = seenChatGPTIds
             chatgptThreads = newChatGPTMeta
         }
 
-        // 2) Legacy local Codex fallback & subagent parent mapping: ~/.codex/state_5.sqlite
+        // 2) Legacy local Codex fallback & unbounded subagent parent mapping: ~/.codex/state_5.sqlite
         if let db = SQLiteReadOnly.open(path: stateDBPath, busyTimeoutMs: 250) {
             defer { sqlite3_close(db) }
+            // Dedicated unbounded query so historical subagent -> parent edges are never truncated by LIMIT 60
+            var parentStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT id, COALESCE(source, '') FROM threads WHERE source LIKE '%parent_thread_id%'", -1, &parentStmt, nil) == SQLITE_OK,
+               let parentStmt = parentStmt {
+                defer { sqlite3_finalize(parentStmt) }
+                while sqlite3_step(parentStmt) == SQLITE_ROW {
+                    let id = colText(parentStmt, 0)
+                    let source = colText(parentStmt, 1)
+                    guard !id.isEmpty,
+                          let data = source.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let parentId = extractSubagentParentId(from: obj),
+                          parentId != id else { continue }
+                    subagentParentMap[id] = parentId
+                }
+            }
+
             var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "SELECT id, title, COALESCE(source, '') FROM threads ORDER BY updated_at DESC LIMIT 60", -1, &stmt, nil) == SQLITE_OK,
+            if sqlite3_prepare_v2(db, "SELECT id, title FROM threads ORDER BY updated_at DESC LIMIT 60", -1, &stmt, nil) == SQLITE_OK,
                let stmt = stmt {
                 defer { sqlite3_finalize(stmt) }
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     let id = colText(stmt, 0)
                     let ti = colText(stmt, 1).truncated(40)
-                    let source = colText(stmt, 2)
-                    guard !id.isEmpty else { continue }
-                    if source.contains("parent_thread_id"),
-                       let data = source.data(using: .utf8),
-                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       let sub = obj["subagent"] as? [String: Any],
-                       let spawn = sub["thread_spawn"] as? [String: Any],
-                       let parentId = spawn["parent_thread_id"] as? String,
-                       !parentId.isEmpty {
-                        subagentParentMap[id] = parentId
-                    }
-                    guard !ti.isEmpty && !codexCatalogIds.contains(id) else { continue }
+                    guard !id.isEmpty && !ti.isEmpty && !codexCatalogIds.contains(id) else { continue }
                     let prevTitle = threadTitles[id]
                     if prevTitle != ti {
                         threadTitles[id] = ti

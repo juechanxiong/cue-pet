@@ -426,7 +426,9 @@ final class SessionNavigator {
     }
 
     private func handleGPTSession(cleanId: String, cleanTitle: String, hasSpecificTitle: Bool, projectId: String? = nil) {
-        // 0) Codex cloud (`hostId=durable`) threads use `codex://threads/<id>?hostId=durable` (NOT `chatgpt.com/c/<id>`!).
+        // 0) Codex cloud (`hostId=durable`) threads: try `codex://threads/<id>?hostId=durable` (NOT `chatgpt.com/c/<id>`!).
+        //    Note: upstream docs guarantee `codex://threads/<id>` for local threads; `hostId=durable` desktop routing
+        //    remains a best-effort deep link (falls back cleanly to activating the app + AX title match if rejected).
         if !cleanId.isEmpty && projectId == "durable",
            let url = URL(string: "codex://threads/\(cleanId)?hostId=durable") {
             openDeepLink(url) { [weak self] ok in
